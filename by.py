@@ -5,22 +5,38 @@ campbell_diagram_tool.py
 Abaqus v2021 .dat modal cikti dosyalarindan Campbell diyagrami ureten
 uretim kalitesinde bir Python araci.
 
-ONEMLI NOT (format varsayimlari hakkinda):
+DESTEKLENEN .dat FORMATLARI:
 -------------------------------------------
-Bu script, Abaqus'un STANDART .dat cikti formatina (EIGENVALUE OUTPUT,
-EFFECTIVE MASS OUTPUT, MASS PROPERTIES OF ENTIRE MODEL bloklari) dayanarak
-yazilmistir. Gercek .dat dosyalarinizdaki satir hizalamalari, bosluk sayisi
-veya baslik ifadeleri (Abaqus surumune / *STEP secimlerine gore) farkli
-olabilir.
+Parser'lar GERCEK Abaqus v2021 .dat yerlesimini esas alir:
 
-Bu yuzden her parser fonksiyonu IKI ASAMALI calisir:
-  1) STRICT   -> bilinen standart Abaqus format regex'i
-  2) FALLBACK -> whitespace-split tabanli, daha toleranslı deneme
-Ikisi de basarisiz olursa, dosya adi + civardaki satirlarla birlikte
-acik bir ParseError firlatilir (sessizce atlanmaz).
+  1) EIGENVALUE OUTPUT — baslik iki satira yayilir, FREQUENCY tek baslik
+     altinda (RAD/TIME) ve (CYCLES/TIME) alt sutunlarina bolunur:
 
-Gercek .dat dosyalarinizdan ornek satirlar paylasildiginda, STRICT
-regex'ler o formata gore netlestirilip sikilastirilmalidir.
+         MODE NO   EIGENVALUE        FREQUENCY        GENERALIZED MASS  ...
+                             (RAD/TIME)  (CYCLES/TIME)
+              1    2.65186E+06    1628.5      259.18       1.0000       ...
+
+  2) EFFECTIVE MASS — baslik 'E F F E C T I V E   M A S S' (sonunda OUTPUT
+     yok), sutunlar X-COMPONENT ... Z-ROTATION, FREQUENCY sutunu YOK ve
+     'TOTAL EFFECTIVE MASS' satiri BASILMAZ. Frekans, mode_no uzerinden
+     EIGENVALUE OUTPUT tablosundan eslestirilir; toplam efektif kutle mod
+     bazli degerlerin toplamidir.
+
+  3) Kutle/atalet — 'TOTAL MASS OF MODEL' ve 'MOMENTS OF INERTIA ABOUT THE
+     ORIGIN' (global eksene gore) bloklari; degerler basligin ALTINDAKI
+     satirda, araya bos satir ve/veya 'I(XX) I(YY) I(ZZ)' etiket satiri
+     girerek basilir.
+
+Geriye donuk uyumluluk icin eski/alternatif yerlesim de desteklenir:
+'EFFECTIVE MASS OUTPUT' basligi + FREQUENCY sutunu + 'TOTAL EFFECTIVE MASS ='
+satiri, ve 'MASS =' / 'I11 =' / 'I22 =' / 'I33 =' bicimi.
+
+Satir okuma sabit sutun genisligine, bosluk sayisina veya sayi gosterimine
+(1628.5 ile 1.6285E+03 farki) BAGLI DEGILDIR: token bazli calisir, yalnizca
+"tamsayi mod no + tamamen sayisal alanlar" satirlari veri kabul edilir ve her
+tablo bir sonraki blok basliginda kesilir. Parse edilemeyen bir blok icin
+dosya adi + civardaki satirlarla birlikte acik bir ParseError firlatilir
+(sessizce atlanmaz).
 """
 
 from __future__ import annotations
@@ -117,6 +133,112 @@ def _to_float(token: str) -> float:
     return float(token)
 
 
+_NUM_TOKEN_RE = re.compile(rf"(?:{_NUM})\Z")
+
+
+def _is_num_token(token: str) -> bool:
+    """Token tek basina gecerli bir Fortran/bilimsel sayi mi?"""
+    return bool(_NUM_TOKEN_RE.match(token))
+
+
+def _title_pattern(phrase: str) -> str:
+    """Baslik SATIRIN TAMAMINI kaplayacak sekilde (satirda baska icerik yok)
+    eslesen regex. Abaqus'ta blok basliklari her zaman kendi satirlarindadir;
+    boylece 'TOTAL EFFECTIVE MASS =' gibi VERI satirlari yanlislikla baslik
+    sanilmaz."""
+    return rf"^[ \t]*{_spaced_header(phrase)}[ \t]*$"
+
+
+def _find_title(text: str, phrase: str, start: int = 0) -> Optional[re.Match]:
+    """Bir blok basligini bulur. Once 'kendi satirinda' (anchored) arar; bazi
+    Abaqus varyantlarinda baslik satirinda ek metin olabilecegi icin bulunamazsa
+    serbest aramaya duser."""
+    anchored = re.compile(_title_pattern(phrase), re.IGNORECASE | re.MULTILINE)
+    m = anchored.search(text, start)
+    if m:
+        return m
+    loose = re.compile(_spaced_header(phrase), re.IGNORECASE)
+    return loose.search(text, start)
+
+
+# Bir tablo blogunun nerede bittigini belirlemek icin kullanilan diger blok
+# basliklari (hem gercek Abaqus hem de eski/dummy format basliklari).
+_SECTION_TITLES = (
+    "EIGENVALUE OUTPUT",
+    "PARTICIPATION FACTORS",
+    "MODAL PARTICIPATION FACTORS",
+    "EFFECTIVE MASS OUTPUT",
+    "EFFECTIVE MASS",
+    "GENERALIZED MASSES",
+    "MASS PROPERTIES OF ENTIRE MODEL",
+    "TOTAL MASS OF MODEL",
+    "MEMORY ESTIMATE",
+    "MOMENTS OF INERTIA ABOUT THE ORIGIN",
+    "MOMENT OF INERTIA ABOUT THE ORIGIN",
+)
+
+
+def _block_after(text: str, start: int) -> str:
+    """`start` konumundan itibaren, BIR SONRAKI blok basligina (veya dosya
+    sonuna) kadar olan metni doner. Boylece bir tablonun satir tarayicisi
+    komsu tablolarin (orn. PARTICIPATION FACTORS) satirlarini yutmaz."""
+    end = len(text)
+    for phrase in _SECTION_TITLES:
+        m = re.compile(_title_pattern(phrase), re.IGNORECASE | re.MULTILINE).search(text, start)
+        if m and m.start() < end:
+            end = m.start()
+    return text[start:end]
+
+
+def _iter_numeric_rows(block: str, min_values: int) -> list[tuple[int, list[float]]]:
+    """Abaqus tablo satirlarini format-bagimsiz okur: ilk token tamsayi
+    (MODE NO), kalan TUM token'lar sayisal olmalidir.
+
+    Sabit sutun genisligi / bosluk sayisi / bilimsel-vs-ondalik gosterim
+    farklarindan etkilenmez; bu yuzden hem
+        1   2.65186E+06   1628.5   259.18   1.0000   0.0000     (gercek Abaqus)
+    hem de
+        1   3.5000E+04    1.8708E+02  2.9770E+01  1.0000E+00  0.0000E+00
+    satirlarini ayni sekilde okur.
+
+    Doner: [(mode_no, [deger, ...]), ...]
+    """
+    rows: list[tuple[int, list[float]]] = []
+    for line in block.splitlines():
+        tokens = line.split()
+        if len(tokens) < min_values + 1:
+            continue
+        if not re.fullmatch(r"\d+", tokens[0]):
+            continue
+        rest = tokens[1:]
+        if not all(_is_num_token(t) for t in rest):
+            continue
+        try:
+            values = [_to_float(t) for t in rest]
+        except ValueError:
+            continue
+        rows.append((int(tokens[0]), values))
+    return rows
+
+
+def _first_numeric_line(block: str, count: int, max_lines: int = 40) -> Optional[list[float]]:
+    """Blogun basindan itibaren, EN AZ `count` adet sayisal token iceren ve
+    baska (sayisal olmayan) token icermeyen ILK satiri bulup ilk `count`
+    degerini doner. Gercek Abaqus ciktisinda baslik ile deger satiri arasinda
+    bos satir ve/veya 'I(XX) I(YY) I(ZZ)' gibi etiket satirlari bulunur."""
+    for line in block.splitlines()[:max_lines]:
+        tokens = line.split()
+        if len(tokens) < count:
+            continue
+        if not all(_is_num_token(t) for t in tokens):
+            continue
+        try:
+            return [_to_float(t) for t in tokens[:count]]
+        except ValueError:
+            continue
+    return None
+
+
 # ============================================================================
 # 2. EIGENVALUE OUTPUT PARSER
 # ============================================================================
@@ -124,70 +246,74 @@ def _to_float(token: str) -> float:
 def parse_eigenvalue_table(text: str, source_file: str) -> pd.DataFrame:
     """
     "EIGENVALUE OUTPUT" tablosunu parse eder.
-    Sutunlar: MODE NO, EIGENVALUE, FREQUENCY(RAD/TIME), FREQUENCY(CYCLES/TIME),
-              GENERALIZED MASS, COMPOSITE MODAL DAMPING
 
-    STRICT: mod satirlarinin basinda tamsayi mod no, ardindan 5 adet sayisal
-            deger bekler.
-    FALLBACK: whitespace-split ile ilk token'i int, sonraki 4-5 token'i float
-              olarak almaya calisir.
+    Gercek Abaqus formatinda baslik IKI satira yayilir ve FREQUENCY tek bir
+    baslik altinda iki alt sutundur:
+
+            E I G E N V A L U E    O U T P U T
+
+        MODE NO   EIGENVALUE          FREQUENCY        GENERALIZED MASS  COMPOSITE MODAL DAMPING
+                              (RAD/TIME)  (CYCLES/TIME)
+
+             1    2.65186E+06    1628.5      259.18        1.0000            0.0000
+
+    Yani veri satiri her zaman: MODE NO + 5 sayisal alan
+      (EIGENVALUE, FREQUENCY[rad/s], FREQUENCY[Hz], GENERALIZED MASS, DAMPING)
+
+    Parser sutun genisligine / bosluk sayisina / sayi gosterimine (1628.5 ile
+    1.6285E+03 farki) bagli DEGILDIR: baslik satirlari token bazli elenir,
+    yalnizca "tamsayi + tamamen sayisal alanlar" satirlari veri kabul edilir.
     """
-    header_match = re.search(_spaced_header("EIGENVALUE OUTPUT"), text, re.IGNORECASE)
+    header_match = _find_title(text, "EIGENVALUE OUTPUT")
     if not header_match:
         raise ParseError(f"[{source_file}] 'EIGENVALUE OUTPUT' basligi bulunamadi.")
 
-    # Basliktan sonraki blogu, bir sonraki buyuk-harfli basliga veya dosya
-    # sonuna kadar al (asiri genis eslesmeyi onlemek icin bos-satir + buyuk
-    # harf basligi sinirini kullaniyoruz).
-    # Not: segment ust seviyede (parse_dat_file) bir sonraki EIGENVALUE OUTPUT
-    # basligina kadar zaten sinirlandirilmis durumda, bu yuzden burada ayrica
-    # "bir sonraki baslik" araması yapmiyoruz (o arama, tablonun kendi sutun
-    # basligiyla ["MODE NO ..."] yanlislikla eslesip blogu sifir uzunluga
-    # kesiyordu).
-    block = text[header_match.end():]
+    # Blok, bir sonraki blok basligina (gercek Abaqus'ta PARTICIPATION FACTORS)
+    # kadar sinirlandirilir; aksi halde komsu tablolarin satirlari da yutulurdu.
+    block = _block_after(text, header_match.end())
 
-    rows = []
-    strict_pat = re.compile(
-        rf"^\s*(\d+)\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s*$",
-        re.MULTILINE,
-    )
-    for m in strict_pat.finditer(block):
-        mode_no = int(m.group(1))
-        rows.append({
-            "mode_no": mode_no,
-            "eigenvalue": _to_float(m.group(2)),
-            "freq_rad_s": _to_float(m.group(3)),
-            "freq_hz": _to_float(m.group(4)),
-            "generalized_mass": _to_float(m.group(5)),
-            "modal_damping": _to_float(m.group(6)),
-        })
-
-    if not rows:
-        # FALLBACK: satir satir whitespace-split dene
-        for lineno, line in enumerate(block.splitlines(), start=1):
-            tokens = line.split()
-            if len(tokens) >= 5 and re.fullmatch(r"\d+", tokens[0]):
-                try:
-                    vals = [_to_float(t) for t in tokens[1:6]]
-                except ValueError:
-                    continue
-                rows.append({
-                    "mode_no": int(tokens[0]),
-                    "eigenvalue": vals[0],
-                    "freq_rad_s": vals[1],
-                    "freq_hz": vals[2],
-                    "generalized_mass": vals[3],
-                    "modal_damping": vals[4] if len(vals) > 4 else 0.0,
-                })
-
-    if not rows:
+    raw_rows = _iter_numeric_rows(block, min_values=4)
+    if not raw_rows:
         raise ParseError(
             f"[{source_file}] EIGENVALUE OUTPUT blogu bulundu ama hicbir mod "
-            f"satiri parse edilemedi (ne strict ne fallback regex eslesti). "
+            f"satiri parse edilemedi. Beklenen satir bicimi: 'MODE_NO EIGENVALUE "
+            f"FREQ(RAD/TIME) FREQ(CYCLES/TIME) GEN.MASS DAMPING'. "
             f"Blok basi ~200 karakter: {block[:200]!r}"
         )
 
+    rows = []
+    seen: set[int] = set()
+    for mode_no, values in raw_rows:
+        if mode_no in seen:  # Abaqus sayfa kirilimlarinda tablo basligi tekrarlanabilir
+            continue
+        seen.add(mode_no)
+        rows.append({
+            "mode_no": mode_no,
+            "eigenvalue": values[0],
+            "freq_rad_s": values[1],
+            "freq_hz": values[2],
+            "generalized_mass": values[3] if len(values) > 3 else np.nan,
+            "modal_damping": values[4] if len(values) > 4 else 0.0,
+        })
+
     df = pd.DataFrame(rows).sort_values("mode_no").reset_index(drop=True)
+
+    # Dogrulama: FREQUENCY(CYCLES/TIME) = FREQUENCY(RAD/TIME) / 2*pi olmali.
+    # Uymuyorsa sutunlar kaymis demektir — sessizce yanlis Campbell diyagrami
+    # uretmek yerine acikca uyar.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        expected_hz = df["freq_rad_s"] / (2.0 * math.pi)
+        rel_err = np.abs(df["freq_hz"] - expected_hz) / np.where(
+            np.abs(expected_hz) > 0, np.abs(expected_hz), np.nan
+        )
+    if np.nanmax(rel_err) > 0.02:
+        warnings.warn(
+            f"[{source_file}] EIGENVALUE OUTPUT: FREQUENCY(CYCLES/TIME) sutunu "
+            f"FREQUENCY(RAD/TIME)/2pi ile uyusmuyor (maks. sapma "
+            f"%{100 * np.nanmax(rel_err):.1f}). Sutun sirasi beklenenden farkli "
+            f"olabilir — frekans degerlerini kontrol edin."
+        )
+
     return df
 
 
@@ -195,81 +321,110 @@ def parse_eigenvalue_table(text: str, source_file: str) -> pd.DataFrame:
 # 3. EFFECTIVE MASS OUTPUT PARSER
 # ============================================================================
 
-def parse_effective_mass_table(text: str, source_file: str) -> tuple[pd.DataFrame, dict[str, float]]:
+def parse_effective_mass_table(
+    text: str,
+    source_file: str,
+    eigen_df: Optional[pd.DataFrame] = None,
+) -> tuple[pd.DataFrame, dict[str, float]]:
     """
-    "EFFECTIVE MASS OUTPUT" tablosunu ve tablo sonundaki "TOTAL EFFECTIVE MASS"
-    satirini parse eder.
+    Efektif kutle tablosunu parse eder. IKI format desteklenir:
+
+    (A) GERCEK ABAQUS FORMATI — baslik "E F F E C T I V E   M A S S",
+        FREQUENCY sutunu YOKTUR ve sutun adlari yon degil bilesen adidir:
+
+            MODE NO  X-COMPONENT  Y-COMPONENT  Z-COMPONENT  X-ROTATION  Y-ROTATION  Z-ROTATION
+                 1   4.44787E-03  2.06637E-04  2.56509E-04    16.586      12.564      167.09
+
+        Bu formatta "TOTAL EFFECTIVE MASS" satiri da BASILMAZ; toplam efektif
+        kutle mod bazli degerlerin toplamidir. Frekans bilgisi EIGENVALUE
+        OUTPUT tablosundan (mode_no uzerinden) eslestirilir.
+
+    (B) ESKI/ALTERNATIF FORMAT — baslik "EFFECTIVE MASS OUTPUT", satirda
+        FREQUENCY sutunu ve tablo sonunda "TOTAL EFFECTIVE MASS =" satiri var.
 
     Doner:
         eff_mass_df: mode_no, freq_hz, X, Y, Z, RX, RY, RZ (mod bazli effective mass)
         total_eff_mass: {"X":..., "Y":..., "Z":..., "RX":..., "RY":..., "RZ":...}
     """
-    header_match = re.search(_spaced_header("EFFECTIVE MASS OUTPUT"), text, re.IGNORECASE)
+    # Once "kendi satirinda" duran basliklar aranir ("EFFECTIVE MASS OUTPUT"
+    # eski format, "EFFECTIVE MASS" gercek Abaqus); ancak o zaman
+    # "TOTAL EFFECTIVE MASS =" VERI satiri baslik sanilmaz. Ikisi de yoksa
+    # serbest aramaya dusulur.
+    header_match = None
+    for phrase in ("EFFECTIVE MASS OUTPUT", "EFFECTIVE MASS"):
+        header_match = re.search(_title_pattern(phrase), text, re.IGNORECASE | re.MULTILINE)
+        if header_match:
+            break
     if not header_match:
-        raise ParseError(f"[{source_file}] 'EFFECTIVE MASS OUTPUT' basligi bulunamadi.")
+        header_match = re.search(_spaced_header("EFFECTIVE MASS OUTPUT"), text, re.IGNORECASE)
+    if not header_match:
+        raise ParseError(
+            f"[{source_file}] Efektif kutle tablosu basligi bulunamadi "
+            f"('E F F E C T I V E   M A S S' veya 'EFFECTIVE MASS OUTPUT')."
+        )
 
-    # Not: segment zaten bir sonraki EIGENVALUE OUTPUT basligina (yani bir
-    # sonraki step'e) kadar sinirli oldugu icin burada ekstra "sonraki baslik"
-    # kesme aramasi yapmiyoruz (bkz. parse_eigenvalue_table'daki ayni not).
-    block = text[header_match.end():]
+    block = _block_after(text, header_match.end())
+
+    # Satir bicimi: MODE NO + 6 alan (gercek Abaqus) veya MODE NO + 7 alan
+    # (FREQUENCY sutunlu eski format).
+    raw_rows = _iter_numeric_rows(block, min_values=6)
+    if not raw_rows:
+        raise ParseError(
+            f"[{source_file}] Efektif kutle blogu bulundu ama hicbir mod satiri "
+            f"parse edilemedi. Beklenen satir bicimi: 'MODE_NO X Y Z RX RY RZ' "
+            f"(gercek Abaqus) veya 'MODE_NO FREQ X Y Z RX RY RZ'. "
+            f"Blok basi ~200 karakter: {block[:200]!r}"
+        )
+
+    # Satirlarin cogunlugu 7 alanliysa ilk alan FREQUENCY'dir.
+    has_freq_col = sum(1 for _, v in raw_rows if len(v) >= 7) > len(raw_rows) / 2
+
+    freq_lookup: dict[int, float] = {}
+    if eigen_df is not None and not eigen_df.empty:
+        freq_lookup = dict(zip(eigen_df["mode_no"], eigen_df["freq_hz"]))
 
     rows = []
-    # STRICT: MODE NO, FREQUENCY, X, Y, Z, RX, RY, RZ = 8 sayisal alan
-    strict_pat = re.compile(
-        rf"^\s*(\d+)\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s*$",
-        re.MULTILINE,
-    )
-    for m in strict_pat.finditer(block):
-        rows.append({
-            "mode_no": int(m.group(1)),
-            "freq_hz": _to_float(m.group(2)),
-            "X": _to_float(m.group(3)),
-            "Y": _to_float(m.group(4)),
-            "Z": _to_float(m.group(5)),
-            "RX": _to_float(m.group(6)),
-            "RY": _to_float(m.group(7)),
-            "RZ": _to_float(m.group(8)),
-        })
-
-    if not rows:
-        for line in block.splitlines():
-            tokens = line.split()
-            if len(tokens) >= 8 and re.fullmatch(r"\d+", tokens[0]):
-                try:
-                    vals = [_to_float(t) for t in tokens[1:8]]
-                except ValueError:
-                    continue
-                rows.append({
-                    "mode_no": int(tokens[0]),
-                    "freq_hz": vals[0],
-                    "X": vals[1], "Y": vals[2], "Z": vals[3],
-                    "RX": vals[4], "RY": vals[5], "RZ": vals[6],
-                })
-
-    if not rows:
-        raise ParseError(
-            f"[{source_file}] EFFECTIVE MASS OUTPUT blogu bulundu ama hicbir "
-            f"mod satiri parse edilemedi. Blok basi ~200 karakter: {block[:200]!r}"
-        )
+    seen: set[int] = set()
+    for mode_no, values in raw_rows:
+        if mode_no in seen:
+            continue
+        seen.add(mode_no)
+        if has_freq_col:
+            freq_hz = values[0]
+            comps = values[1:7]
+        else:
+            freq_hz = freq_lookup.get(mode_no, np.nan)
+            comps = values[0:6]
+        row = {"mode_no": mode_no, "freq_hz": freq_hz}
+        row.update({d: comps[i] for i, d in enumerate(ALL_DIRECTIONS)})
+        rows.append(row)
 
     eff_mass_df = pd.DataFrame(rows).sort_values("mode_no").reset_index(drop=True)
 
-    # TOTAL EFFECTIVE MASS satiri: esnek bosluk toleransli regex, 6 yon
+    if not has_freq_col:
+        missing = eff_mass_df.loc[eff_mass_df["freq_hz"].isna(), "mode_no"].tolist()
+        if missing:
+            raise ParseError(
+                f"[{source_file}] EFFECTIVE MASS tablosunda FREQUENCY sutunu yok "
+                f"(gercek Abaqus formati) ve su modlar EIGENVALUE OUTPUT "
+                f"tablosunda bulunamadi: {missing}. Frekans eslestirmesi "
+                f"yapilamadigi icin Campbell diyagrami cizilemez."
+            )
+
+    # TOTAL EFFECTIVE MASS satiri sadece eski formatta basilir. Gercek Abaqus
+    # ciktisinda yoktur -> mod bazli degerlerin toplami kullanilir.
     total_pat = re.compile(
         rf"TOTAL\s+EFFECTIVE\s+MASS\s*[:=]?\s*"
         rf"({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})",
         re.IGNORECASE,
     )
     total_match = total_pat.search(block)
-    if not total_match:
-        raise ParseError(
-            f"[{source_file}] 'TOTAL EFFECTIVE MASS' satiri bulunamadi veya "
-            f"beklenen 6 sayisal alanla eslesmedi (X,Y,Z,RX,RY,RZ)."
-        )
-
-    total_eff_mass = {
-        d: _to_float(total_match.group(i + 1)) for i, d in enumerate(ALL_DIRECTIONS)
-    }
+    if total_match:
+        total_eff_mass = {
+            d: _to_float(total_match.group(i + 1)) for i, d in enumerate(ALL_DIRECTIONS)
+        }
+    else:
+        total_eff_mass = {d: float(eff_mass_df[d].sum()) for d in ALL_DIRECTIONS}
 
     return eff_mass_df, total_eff_mass
 
@@ -283,39 +438,90 @@ def parse_model_mass_inertia(text: str, source_file: str) -> ModelMassInertia:
     Modelin gercek TOPLAM KUTLESI ve ORIJINE GORE atalet momentini (I11, I22,
     I33 -> RX, RY, RZ olarak eslenir) parse eder.
 
-    VARSAYIM (dogrulanmasi gerekir): Standart Abaqus ciktisinda bu bilgi
-    "MASS PROPERTIES OF ENTIRE MODEL" basligi altinda, "MASS =" ve
-    "MOMENT OF INERTIA ABOUT THE ORIGIN" alt basligiyla I11/I22/I33 seklinde
-    yer alir. Gercek .dat orneginiz farkli hizalanmissa bu regex'i o ornege
-    gore guncellemek gerekir.
+    IKI format desteklenir:
+
+    (A) GERCEK ABAQUS FORMATI — deger, basligindan SONRAKI satirda (araya bos
+        satir ve/veya etiket satiri girerek) basilir:
+
+                    TOTAL MASS OF MODEL
+
+                     1.9982445E-02
+
+                    MOMENTS OF INERTIA ABOUT THE ORIGIN
+                       I(XX)          I(YY)          I(ZZ)
+
+                     596.2242       785.4703       887.2491
+
+    (B) ESKI/ALTERNATIF FORMAT — 'MASS =' ve 'I11 =' / 'I22 =' / 'I33 ='
+        seklinde etiket-esittir-deger.
+
+    Atalet momenti GLOBAL EKSENE (orijine) gore olan degerlerdir; agirlik
+    merkezine gore basilan 'MOMENTS OF INERTIA ABOUT THE CENTER OF MASS'
+    blogu bilerek KULLANILMAZ.
     """
-    mass_pat = re.search(rf"MASS\s*[:=]\s*({_NUM})", text, re.IGNORECASE)
-    if not mass_pat:
+    total_mass = None
+
+    # (A) 'TOTAL MASS OF MODEL' -> sonraki sayisal satir
+    mass_header = re.search(r"TOTAL\s+MASS\s+OF\s+(?:THE\s+)?MODEL", text, re.IGNORECASE)
+    if mass_header:
+        vals = _first_numeric_line(text[mass_header.end():], count=1)
+        if vals:
+            total_mass = vals[0]
+
+    # (B) 'MASS = ...'
+    if total_mass is None:
+        mass_pat = re.search(rf"\bMASS\s*[:=]\s*({_NUM})", text, re.IGNORECASE)
+        if mass_pat:
+            total_mass = _to_float(mass_pat.group(1))
+
+    if total_mass is None:
         raise ParseError(
-            f"[{source_file}] Modelin toplam kutlesi ('MASS =') bulunamadi. "
-            f"Bu bilgi genellikle 'MASS PROPERTIES OF ENTIRE MODEL' basligi "
-            f"altinda yer alir."
+            f"[{source_file}] Modelin toplam kutlesi bulunamadi "
+            f"('TOTAL MASS OF MODEL' blogu veya 'MASS =' satiri)."
         )
-    total_mass = _to_float(mass_pat.group(1))
     if total_mass == 0.0:
         raise ParseError(f"[{source_file}] Modelin toplam kutlesi 0 olarak okundu — gecersiz.")
 
-    origin_header = re.search(r"MOMENT\s+OF\s+INERTIA\s+ABOUT\s+THE\s+ORIGIN", text, re.IGNORECASE)
+    origin_header = re.search(
+        r"MOMENTS?\s+OF\s+INERTIA\s+ABOUT\s+THE\s+ORIGIN", text, re.IGNORECASE
+    )
     if not origin_header:
         raise ParseError(
-            f"[{source_file}] 'MOMENT OF INERTIA ABOUT THE ORIGIN' basligi bulunamadi."
+            f"[{source_file}] 'MOMENTS OF INERTIA ABOUT THE ORIGIN' basligi bulunamadi."
         )
 
-    inertia_block = text[origin_header.end(): origin_header.end() + 600]
-    inertia = {}
-    for label, key in (("I11", "RX"), ("I22", "RY"), ("I33", "RZ")):
-        m = re.search(rf"{label}\s*[:=]\s*({_NUM})", inertia_block, re.IGNORECASE)
-        if not m:
-            raise ParseError(
-                f"[{source_file}] '{label}' (atalet momenti, {key} yonu) "
-                f"'MOMENT OF INERTIA ABOUT THE ORIGIN' blogunda bulunamadi."
-            )
-        inertia[key] = _to_float(m.group(1))
+    inertia_block = text[origin_header.end(): origin_header.end() + 800]
+    inertia: dict[str, float] = {}
+
+    # (B) Etiketli varyant: I11 = / I(XX) =
+    label_sets = (
+        (("I11", "RX"), ("I22", "RY"), ("I33", "RZ")),
+        ((r"I\(XX\)", "RX"), (r"I\(YY\)", "RY"), (r"I\(ZZ\)", "RZ")),
+    )
+    for labels in label_sets:
+        found = {}
+        for label, key in labels:
+            m = re.search(rf"{label}\s*[:=]\s*({_NUM})", inertia_block, re.IGNORECASE)
+            if not m:
+                break
+            found[key] = _to_float(m.group(1))
+        if len(found) == 3:
+            inertia = found
+            break
+
+    # (A) Gercek Abaqus: 'I(XX) I(YY) I(ZZ)' etiket satirinin ardindan gelen
+    # ilk 3-sayili satir.
+    if not inertia:
+        vals = _first_numeric_line(inertia_block, count=3)
+        if vals:
+            inertia = {"RX": vals[0], "RY": vals[1], "RZ": vals[2]}
+
+    if not inertia:
+        raise ParseError(
+            f"[{source_file}] 'MOMENTS OF INERTIA ABOUT THE ORIGIN' blogunda "
+            f"I(XX)/I(YY)/I(ZZ) (veya I11/I22/I33) degerleri okunamadi. "
+            f"Blok basi ~200 karakter: {inertia_block[:200]!r}"
+        )
 
     return ModelMassInertia(total_mass_kg=total_mass, inertia_origin=inertia, source_file=source_file)
 
@@ -332,7 +538,13 @@ def parse_dat_file(filepath: str) -> list[DatFileModalResult]:
     """
     text = _read_dat_text(filepath)
 
-    eigen_headers = list(re.finditer(_spaced_header("EIGENVALUE OUTPUT"), text, re.IGNORECASE))
+    # Baslik once 'kendi satirinda' aranir (gercek Abaqus ciktisinda oyledir);
+    # bulunamazsa serbest aramaya dusulur.
+    eigen_headers = list(
+        re.finditer(_title_pattern("EIGENVALUE OUTPUT"), text, re.IGNORECASE | re.MULTILINE)
+    )
+    if not eigen_headers:
+        eigen_headers = list(re.finditer(_spaced_header("EIGENVALUE OUTPUT"), text, re.IGNORECASE))
     if not eigen_headers:
         raise ParseError(f"[{filepath}] Dosyada hic 'EIGENVALUE OUTPUT' blogu bulunamadi.")
 
@@ -354,7 +566,9 @@ def parse_dat_file(filepath: str) -> list[DatFileModalResult]:
         segment = text[seg_start:seg_end]
 
         eigen_df = parse_eigenvalue_table(segment, filepath)
-        eff_mass_df, total_eff_mass = parse_effective_mass_table(segment, filepath)
+        # Gercek Abaqus EFFECTIVE MASS tablosunda FREQUENCY sutunu yoktur;
+        # frekans, eigen_df'ten mode_no uzerinden eslestirilir.
+        eff_mass_df, total_eff_mass = parse_effective_mass_table(segment, filepath, eigen_df=eigen_df)
 
         results.append(DatFileModalResult(
             source_file=filepath,
@@ -1695,39 +1909,83 @@ def plot_campbell_diagram(
 # ============================================================================
 
 def _generate_dummy_dat(path: str) -> None:
-    """Test/demo amacli, VARSAYILAN Abaqus formatina uygun sahte bir .dat dosyasi uretir.
-    Gercek dosyalarla dogrulanmasi gerekir."""
+    """Test/demo amacli sahte bir .dat dosyasi uretir.
+
+    Bicim, GERCEK Abaqus v2021 .dat ciktisiyla birebir ayni yerlesimdedir:
+      * EIGENVALUE OUTPUT basligi iki satirli, FREQUENCY tek baslik altinda
+        (RAD/TIME) ve (CYCLES/TIME) alt sutunlarina bolunmus,
+      * araya PARTICIPATION FACTORS tablosu giriyor,
+      * EFFECTIVE MASS tablosunda FREQUENCY sutunu ve 'TOTAL EFFECTIVE MASS'
+        satiri YOK; sutun adlari X-COMPONENT ... Z-ROTATION,
+      * kutle/atalet bilgisi 'TOTAL MASS OF MODEL' ve 'MOMENTS OF INERTIA
+        ABOUT THE ORIGIN' bloklarinda, deger bir SONRAKI satirda.
+    """
     content = """
-                              E I G E N V A L U E   O U T P U T
+              TOTAL MASS OF MODEL
 
- MODE NO      EIGENVALUE            FREQUENCY            FREQUENCY            GENERALIZED MASS    COMPOSITE MODAL DAMPING
-        1     3.5000E+04           1.8708E+02          2.9770E+01           1.0000E+00           0.0000E+00
-        2     8.2000E+04           2.8636E+02          4.5580E+01           1.0000E+00           0.0000E+00
-        3     1.9600E+05           4.4272E+02          7.0470E+01           1.0000E+00           0.0000E+00
-        4     3.1000E+05           5.5678E+02          8.8620E+01           1.0000E+00           0.0000E+00
-        5     5.4000E+05           7.3485E+02          1.1697E+02           1.0000E+00           0.0000E+00
+               1.8500E+01
+
+              LOCATION OF THE CENTER OF MASS OF THE MODEL
+
+              -89.94078       115.8517       45.47664
+
+              MOMENTS OF INERTIA ABOUT THE ORIGIN
+                 I(XX)          I(YY)          I(ZZ)
+
+               3.2000E+00     4.1000E+00     1.2000E+00
+
+              PRODUCTS OF INERTIA ABOUT THE ORIGIN
+                 I(XY)          I(XZ)          I(YZ)
+
+               144.2232       157.6475      -38.51613
+
+              MOMENTS OF INERTIA ABOUT THE CENTER OF MASS
+                 I(XX)          I(YY)          I(ZZ)
+
+               286.7011       582.4992       457.4073
 
 
-                              E F F E C T I V E   M A S S   O U T P U T
+                          E I G E N V A L U E    O U T P U T
 
- MODE NO    FREQUENCY         X              Y              Z              RX             RY             RZ
-        1   2.9770E+01      1.2000E+01     0.0000E+00     0.0000E+00     0.0000E+00     3.4000E+00     0.0000E+00
-        2   4.5580E+01      0.0000E+00     8.5000E+00     0.0000E+00     2.1000E+00     0.0000E+00     0.0000E+00
-        3   7.0470E+01      3.0000E+00     0.0000E+00     6.2000E+00     0.0000E+00     0.0000E+00     1.1000E+00
-        4   8.8620E+01      0.0000E+00     4.5000E+00     0.0000E+00     0.8000E+00     0.0000E+00     0.0000E+00
-        5   1.1697E+02      1.4000E+00     0.0000E+00     2.0000E+00     0.0000E+00     0.5000E+00     0.0000E+00
+    MODE NO      EIGENVALUE               FREQUENCY          GENERALIZED MASS   COMPOSITE MODAL DAMPING
+                                  (RAD/TIME)   (CYCLES/TIME)
 
-                        TOTAL EFFECTIVE MASS =   1.6400E+01     1.3000E+01     8.2000E+00     3.0000E+00     3.9000E+00     1.1000E+00
+         1      3.49877E+04         187.05         29.770         1.0000            0.0000
+         2      8.20193E+04         286.39         45.580         1.0000            0.0000
+         3      1.96045E+05         442.77         70.470         1.0000            0.0000
+         4      3.10082E+05         556.85         88.620         1.0000            0.0000
+         5      5.40225E+05         735.00        116.970         1.0000            0.0000
 
 
-                                       M A S S   P R O P E R T I E S   O F   E N T I R E   M O D E L
+                          P A R T I C I P A T I O N    F A C T O R S
 
-  MASS =   1.8500E+01
+    MODE NO    X-COMPONENT    Y-COMPONENT    Z-COMPONENT    X-ROTATION     Y-ROTATION     Z-ROTATION
 
-  MOMENT OF INERTIA ABOUT THE ORIGIN
-                             I11 =   3.2000E+00
-                             I22 =   4.1000E+00
-                             I33 =   1.2000E+00
+         1    -6.66923E-02   -1.43749E-02   -1.60159E-02    -4.0726         3.5445         12.926
+         2     5.22161E-02    2.81821E-04    3.41028E-03    -0.19875        4.0012        -8.6961
+         3     1.58341E-02   -2.60912E-02   -6.33147E-02   -13.966         -0.28226       -3.6359
+         4     1.21175E-02    4.99110E-03    1.33889E-02     1.7555         -1.4973        -1.4012
+         5     1.38881E-02   -2.88241E-02   -3.89706E-03    -6.5833          1.1585        -2.6455
+
+
+                          E F F E C T I V E   M A S S
+
+    MODE NO    X-COMPONENT    Y-COMPONENT    Z-COMPONENT    X-ROTATION     Y-ROTATION     Z-ROTATION
+
+         1     1.2000E+01     0.0000E+00     0.0000E+00     0.0000E+00     3.4000E+00     0.0000E+00
+         2     0.0000E+00     8.5000E+00     0.0000E+00     2.1000E+00     0.0000E+00     0.0000E+00
+         3     3.0000E+00     0.0000E+00     6.2000E+00     0.0000E+00     0.0000E+00     1.1000E+00
+         4     0.0000E+00     4.5000E+00     0.0000E+00     0.8000E+00     0.0000E+00     0.0000E+00
+         5     1.4000E+00     0.0000E+00     2.0000E+00     0.0000E+00     0.5000E+00     0.0000E+00
+
+
+                          M E M O R Y   E S T I M A T E
+
+ PROCESS      FLOATING PT       MINIMUM MEMORY      MEMORY TO
+              OPERATIONS        REQUIRED            MINIMIZE I/O
+              PER ITERATION     (MB)                (MB)
+
+       1      7.44E+12          3710                56294
 """
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(content)
@@ -1737,38 +1995,57 @@ def _generate_dummy_dat_variant2(path: str) -> None:
     """Ilk demo dosyasindan (FARKLI frekanslar, efektif kutle dagilimi ve
     model kutle/atalet degerleriyle) BAGIMSIZ ikinci bir sahte .dat dosyasi
     uretir. Amac: 'Tum dosyalari TEK grafikte birlestir' ozelligini iki
-    farkli veri kumesiyle gosterebilmek (demo modunda otomatik kullanilir)."""
+    farkli veri kumesiyle gosterebilmek (demo modunda otomatik kullanilir).
+
+    Bicim yine gercek Abaqus .dat yerlesimidir (bkz. _generate_dummy_dat)."""
     content = """
-                              E I G E N V A L U E   O U T P U T
+              TOTAL MASS OF MODEL
 
- MODE NO      EIGENVALUE            FREQUENCY            FREQUENCY            GENERALIZED MASS    COMPOSITE MODAL DAMPING
-        1     6.4756E+04           2.5447E+02          4.0500E+01           1.0000E+00           0.0000E+00
-        2     1.5176E+05           3.8956E+02          6.2000E+01           1.0000E+00           0.0000E+00
-        3     3.6016E+05           6.0013E+02          9.5500E+01           1.0000E+00           0.0000E+00
-        4     5.6852E+05           7.5400E+02          1.2000E+02           1.0000E+00           0.0000E+00
-        5     9.9182E+05           9.9590E+02          1.5850E+02           1.0000E+00           0.0000E+00
+               2.2000E+01
 
+              MOMENTS OF INERTIA ABOUT THE ORIGIN
+                 I(XX)          I(YY)          I(ZZ)
 
-                              E F F E C T I V E   M A S S   O U T P U T
+               3.7000E+00     4.9000E+00     1.5000E+00
 
- MODE NO    FREQUENCY         X              Y              Z              RX             RY             RZ
-        1   4.0500E+01      1.4200E+01     0.0000E+00     0.0000E+00     0.0000E+00     4.1000E+00     0.0000E+00
-        2   6.2000E+01      0.0000E+00     9.8000E+00     0.0000E+00     2.6000E+00     0.0000E+00     0.0000E+00
-        3   9.5500E+01      3.6000E+00     0.0000E+00     7.4000E+00     0.0000E+00     0.0000E+00     1.3000E+00
-        4   1.2000E+02      0.0000E+00     5.4000E+00     0.0000E+00     0.9000E+00     0.0000E+00     0.0000E+00
-        5   1.5850E+02      1.9000E+00     0.0000E+00     2.3000E+00     0.0000E+00     0.6000E+00     0.0000E+00
+              MOMENTS OF INERTIA ABOUT THE CENTER OF MASS
+                 I(XX)          I(YY)          I(ZZ)
 
-                        TOTAL EFFECTIVE MASS =   2.0100E+01     1.5700E+01     9.9000E+00     3.6000E+00     4.5000E+00     1.4000E+00
+               286.7011       582.4992       457.4073
 
 
-                                       M A S S   P R O P E R T I E S   O F   E N T I R E   M O D E L
+                          E I G E N V A L U E    O U T P U T
 
-  MASS =   2.2000E+01
+    MODE NO      EIGENVALUE               FREQUENCY          GENERALIZED MASS   COMPOSITE MODAL DAMPING
+                                  (RAD/TIME)   (CYCLES/TIME)
 
-  MOMENT OF INERTIA ABOUT THE ORIGIN
-                             I11 =   3.7000E+00
-                             I22 =   4.6000E+00
-                             I33 =   1.5000E+00
+         1      6.47549E+04         254.47         40.500         1.0000            0.0000
+         2      1.51757E+05         389.56         62.000         1.0000            0.0000
+         3      3.60108E+05         600.09         95.500         1.0000            0.0000
+         4      5.68486E+05         753.98        120.000         1.0000            0.0000
+         5      9.91817E+05         995.90        158.500         1.0000            0.0000
+
+
+                          P A R T I C I P A T I O N    F A C T O R S
+
+    MODE NO    X-COMPONENT    Y-COMPONENT    Z-COMPONENT    X-ROTATION     Y-ROTATION     Z-ROTATION
+
+         1    -5.12340E-02   -1.10021E-02   -1.22087E-02    -3.1140         2.7009         9.8712
+         2     4.01118E-02    2.14502E-04    2.60912E-03    -0.15201        3.0644        -6.6410
+         3     1.20834E-02   -1.98871E-02   -4.82160E-02   -10.660         -0.21422       -2.7702
+         4     9.27013E-03    3.80811E-03    1.02011E-02     1.3402         -1.1409        -1.0704
+         5     1.06012E-02   -2.19813E-02   -2.97012E-03    -5.0104          0.8801        -2.0202
+
+
+                          E F F E C T I V E   M A S S
+
+    MODE NO    X-COMPONENT    Y-COMPONENT    Z-COMPONENT    X-ROTATION     Y-ROTATION     Z-ROTATION
+
+         1     1.4200E+01     0.0000E+00     0.0000E+00     0.0000E+00     4.1000E+00     0.0000E+00
+         2     0.0000E+00     9.8000E+00     0.0000E+00     2.6000E+00     0.0000E+00     0.0000E+00
+         3     3.6000E+00     0.0000E+00     7.4000E+00     0.0000E+00     0.0000E+00     1.3000E+00
+         4     0.0000E+00     5.4000E+00     0.0000E+00     9.0000E-01     0.0000E+00     0.0000E+00
+         5     1.9000E+00     0.0000E+00     2.3000E+00     0.0000E+00     6.0000E-01     0.0000E+00
 """
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(content)
