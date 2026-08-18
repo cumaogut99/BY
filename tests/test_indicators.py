@@ -113,3 +113,25 @@ def test_indicator_scalars_are_exportable():
     row = ci.scalar_items()
     assert {"fm0", "fm4", "m6a", "m8a", "na4_star", "slf"} <= set(row)
     assert all(isinstance(v, float) for v in row.values())
+
+
+# ------------------------------------------------------------ hız kovaları
+def test_speed_bins_separate_operating_points():
+    from vibrodiag.indicators import speed_bin_index, speed_bin_label
+    # %10 genişlikte kovalar: 1200 ve 1250 aynı, 1200 ve 3000 farklı olmalı
+    assert speed_bin_index(1200.0) == speed_bin_index(1250.0)
+    assert speed_bin_index(1200.0) != speed_bin_index(3000.0)
+    assert speed_bin_index(600.0) < speed_bin_index(3000.0)
+    label = speed_bin_label(speed_bin_index(1200.0))
+    lo, hi = (float(v) for v in label.split(" ")[0].split("-"))
+    assert lo <= 1200.0 <= hi
+
+
+def test_speed_bin_is_monotonic_and_handles_zero():
+    from vibrodiag.indicators import speed_bin_index
+    prev = speed_bin_index(100.0)
+    for rpm in (200.0, 400.0, 800.0, 1600.0, 3200.0):
+        cur = speed_bin_index(rpm)
+        assert cur > prev
+        prev = cur
+    assert speed_bin_index(0.0) < -1000

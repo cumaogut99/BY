@@ -206,11 +206,27 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         if not path:
             return
+        usecols = None
+        sample_rate = None
+        if Path(path).suffix.lower() in (".csv", ".txt", ".tsv"):
+            from .import_dialog import ImportDialog
+            try:
+                dlg = ImportDialog(Path(path), self.config.acquisition.channels,
+                                   self.config.acquisition.sample_rate, self)
+            except Exception as exc:                    # noqa: BLE001
+                self.on_error(f"Dosya tanınamadı: {exc}")
+                return
+            if dlg.exec() != QtWidgets.QDialog.Accepted:
+                return
+            settings = dlg.settings()
+            usecols, sample_rate = settings.usecols, settings.sample_rate
+
         self.statusBar().showMessage(f"Yükleniyor: {path}")
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
 
-        worker = LoaderWorker(path, self.config)
+        worker = LoaderWorker(path, self.config, usecols=usecols,
+                              sample_rate=sample_rate)
         thread = QtCore.QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)

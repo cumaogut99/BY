@@ -218,6 +218,7 @@ class AnalysisConfig:
     envelope_max_order: float = 20.0  # zarf spektrumunda gösterilen max order
     max_plot_points: int = 8000       # UI'ya gönderilen max nokta (decimation)
     min_rpm: float = 20.0             # bunun altındaki devirler analiz dışı
+    speed_bin_pct: float = 10.0       # trend/temel çizgi hız kovası genişliği (%)
     detrend: bool = True
 
     def validate(self) -> None:
@@ -263,7 +264,8 @@ class AppConfig:
                     "mesh_harmonics", "shaft_harmonics", "sideband_count",
                     "resample_kind", "antialias", "kurtogram_max_level",
                     "kurtogram_min_bw_orders",
-                    "envelope_max_order", "max_plot_points", "min_rpm", "detrend",
+                    "envelope_max_order", "max_plot_points", "min_rpm",
+                    "speed_bin_pct", "detrend",
                 )
             },
             "cache_dir": str(self.cache_dir),

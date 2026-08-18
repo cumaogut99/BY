@@ -32,7 +32,43 @@ __all__ = [
     "Na4StarTracker",
     "TrendTracker",
     "Trend",
+    "speed_bin_index",
+    "speed_bin_label",
 ]
+
+
+# --------------------------------------------------------------------------
+# Hız kovaları (operating point binning)
+# --------------------------------------------------------------------------
+
+
+def speed_bin_index(rpm: float, width_pct: float = 10.0) -> int:
+    """Devri oransal genişlikte bir kovaya eşler.
+
+    NEDEN GEREKLİ: Titreşim indekslerinin çoğu çalışma noktasına (devir/yük)
+    bağlıdır. Devir yükseldikçe analiz bandı genişler, artık sinyalin varyansı
+    doğal olarak büyür. Tek bir temel çizgi kullanılırsa, bir devir TARAMASI
+    (run-up / coast-down) hasar gibi görünür - NA4* paydası "hasar var"
+    sanılarak dondurulur ve indeks patlar.
+
+    Çözüm: her hız kovası KENDİ temel çizgisini tutar; karşılaştırma daima
+    aynı çalışma noktasındaki geçmiş bloklarla yapılır. Endüstriyel durum
+    izleme sistemlerinin standart yaklaşımıdır.
+
+    Kovalar oransaldır (varsayılan %10): 600-660, 660-726, ... Böylece düşük
+    ve yüksek devirde çözünürlük dengeli olur.
+    """
+    if rpm <= 0:
+        return -(1 << 30)
+    ratio = 1.0 + max(width_pct, 1.0) / 100.0
+    return int(np.floor(np.log(rpm / 60.0) / np.log(ratio)))
+
+
+def speed_bin_label(index: int, width_pct: float = 10.0) -> str:
+    """Kovanın devir aralığını okunur biçimde döndürür."""
+    ratio = 1.0 + max(width_pct, 1.0) / 100.0
+    lo = 60.0 * ratio ** index
+    return f"{lo:.0f}-{lo * ratio:.0f} d/dk"
 
 
 # --------------------------------------------------------------------------

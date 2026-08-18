@@ -1,5 +1,6 @@
 """Uçtan uca hat testleri: sentetik hata -> doğru dişli teşhisi."""
 
+import numpy as np
 import pytest
 
 from vibrodiag.config import AnalysisConfig, AppConfig
@@ -150,3 +151,78 @@ def test_custom_analysis_config_changes_block_count(sim_factory):
     res = pipe.analyze(0)
     assert res.tsa["S1"].samples_per_rev == 256
     assert res.tsa["S1"].n_revs == 64
+
+
+# --------------------------------------------- değişken devir (tarama) senaryoları
+def test_orders_stay_locked_across_a_wide_speed_sweep(sim_factory):
+    """600 -> 3000 d/dk run-up boyunca GMF tepesi order 29'da kalmalı."""
+    pipe, results = _run(sim_factory, "sweep_wide", duration=60.0,
+                         rpm=600.0, rpm_end=3000.0, seed=6)
+    rpms = [r.mean_rpm for r in results]
+    assert min(rpms) < 750 and max(rpms) > 2900        # tarama gerçekten geniş
+    for res in results[::5]:
+        sp = res.order_spectra[pipe.primary_channel]
+        window = (sp.orders > 25) & (sp.orders < 33)
+        peak_order = sp.orders[window][int(np.argmax(sp.amplitude[window]))]
+        assert peak_order == pytest.approx(29.0, abs=0.05)
+
+
+def test_healthy_sweep_produces_no_warnings(sim_factory):
+    """Devir taraması tek başına hasar sinyali üretmemeli.
+
+    Devir yükseldikçe analiz bandı genişler ve artık varyansı doğal olarak
+    büyür; temel çizgiler hız kovası bazında tutulmasaydı NA4* patlar ve
+    sağlıklı bir run-up hasar gibi görünürdü.
+    """
+    pipe, results = _run(sim_factory, "sweep_healthy", duration=60.0,
+                         rpm=600.0, rpm_end=3000.0, seed=6)
+    warned = [r for r in results if r.report.overall_severity >= Severity.WARNING]
+    assert not warned, [f.component for f in warned[0].report.findings]
+
+
+@pytest.mark.parametrize("name,rpm,rpm_end,gear_key,gear_name", [
+    ("runup", 600.0, 3000.0, "Z1", "Krank Dişlisi"),
+    ("coast", 2400.0, 700.0, "Z3", "Pervane Şaftı Dişlisi"),
+])
+def test_fault_is_found_throughout_a_sweep(sim_factory, name, rpm, rpm_end,
+                                           gear_key, gear_name):
+    pipe, results = _run(sim_factory, f"sweep_{name}",
+                         [FaultSpec("local_crack", gear_key, 1.3)],
+                         duration=60.0, rpm=rpm, rpm_end=rpm_end, seed=6)
+    flagged = 0
+    for res in results:
+        gear_findings = [f for f in res.report.findings
+                         if f.code.startswith(("R4", "R5"))
+                         and f.severity >= Severity.WARNING]
+        if any(gear_name in f.component for f in gear_findings):
+            flagged += 1
+    # hatalı dişli blokların büyük çoğunluğunda işaret edilmeli
+    assert flagged >= 0.9 * len(results)
+
+    # ve hasar indeksleri her blokta en yüksek o dişlide olmalı
+    for res in results[::5]:
+        worst = max(res.indicators.values(), key=lambda ci: ci.fm4)
+        assert worst.gear_key == gear_key
+
+
+def test_speed_bins_are_reported(sim_factory):
+    pipe, results = _run(sim_factory, "bins", duration=60.0,
+                         rpm=600.0, rpm_end=3000.0, seed=6)
+    labels = {r.speed_bin_label for r in results}
+    assert len(labels) > 3                     # tarama birçok kovaya yayılmalı
+    assert all("d/dk" in lbl for lbl in labels)
+
+
+def test_rpm_ripple_does_not_break_tsa(tmp_path):
+    """Devirdeki dalgalanma (piston kaynaklı) order takibiyle giderilmeli."""
+    from vibrodiag.simulate import SimulationSpec, simulate_to_file
+    spec = SimulationSpec(duration=20.0, rpm_start=1200.0, rpm_ripple=120.0,
+                          rpm_ripple_hz=0.7, faults=[], seed=6)
+    src, prof = simulate_to_file(tmp_path / "r.f32", spec)
+    pipe = DiagnosticPipeline(src, prof, AppConfig())
+    results = list(pipe.iter_results())
+    assert results
+    for res in results:
+        # senkron enerji oranı yüksek kalmalı: TSA bozulmamış demektir
+        assert res.tsa["S1"].sync_ratio > 0.8
+        assert res.report.overall_severity <= Severity.WATCH

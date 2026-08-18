@@ -52,36 +52,37 @@ GMF1   = f_rot1 · 29
 GMF2   = f_rot2 · 31 = f_rot3 · 49
 ```
 
-### ⚠ Şartnamedeki kinematik tutarsızlık ve çözümü
+### Dişli düzeni: üç dişlilik ara dişli (idler) treni
 
-Şartnamede hem `f_rot3 = f_rot1 · (29/49)` hem de `GMF2 = f_rot2 · 49`
-verilmişti. Bu ikisi aynı anda doğru olamaz:
+Sistemde **üç dişli** vardır: krank üzerinde Z1=29, ara mil üzerinde Z2=31,
+pervane şaftı üzerinde Z3=49. Ara mildeki tek dişli **her iki kademeye de**
+girer (Z1 ile ve Z3 ile kavraşır) — klasik ara dişli (idler) treni.
 
-* `f_rot3 = f_rot1 · 29/49` oranı, ara milin ikinci kademe pinyonunun
-  **31 dişli** olmasını gerektirir — yani tek bir dişli her iki kademeye de
-  giriyor (**ara dişli / idler düzeni**). Bu düzende
-  `GMF2 = f_rot2 · 31 = f_rot3 · 49 = GMF1`, yani iki kademenin kavrama
-  frekansı **çakışır** (idler düzeninin bilinen bir özelliğidir).
-* `GMF2 = f_rot2 · 49` ifadesi ise ara mil üzerindeki çıkış pinyonunun
-  **49 dişli** olmasını gerektirir; o durumda `f_rot3` oranı da değişir
-  (`Z3` bilinmeyen olurdu ve tam sayı çıkmıyor).
+Bunun iki kaçınılmaz sonucu vardır:
 
-Uygulama, şartnamedeki **devir oranını** esas alır (ölçülebilir ve doğrulanabilir
-olan budur) ve ikinci kademe pinyon diş sayısını serbest bırakır:
+1. **Devir oranı ara dişliden bağımsızdır**: `f_rot3 = f_rot1 · (29/49)`.
+   Ara dişlinin diş sayısı toplam orana girmez, yalnızca kendi devrini
+   belirler. Şartnamedeki oran budur ve uygulama bunu birebir üretir.
+2. **İki kademenin kavrama frekansı ÇAKIŞIR**: `GMF1 = GMF2 = f_rot1 · 29`.
+   Ara dişli her iki kavramada da aynı dişleri kullandığı için fiziksel
+   olarak tek bir kavrama frekansı vardır. (Şartnamedeki `GMF2 = f_rot2 · 49`
+   ifadesi bir yazım hatasıdır: bir kavrama frekansı daima *o mil üzerindeki*
+   dişlinin diş sayısıyla çarpılır; 49 dişli dişli ara milde değil pervane
+   şaftındadır. `f_rot2 · 49` hiçbir fiziksel bileşene karşılık gelmez.)
+
+Uygulama bu çakışmayı gizlemez: `gearbox.gmf_degenerate` ile bildirir ve her
+rapora not düşer. Kademe ayrımı GMF genliğinden yapılamayacağı için, **hangi
+dişlinin hatalı olduğu TSA yalıtımı, yan bant aralığı ve zarf spektrumu payı
+ile belirlenir** (bkz. §5) — doğrulama testlerinde üç dişli için de ayrı ayrı
+%100 doğru atıf sağlanmıştır.
+
+Farklı bir mimariye (ara milde iki ayrı dişli bulunan bileşik tren) geçilirse
+tek parametre yeterlidir; tüm oranlar, order'lar ve kurallar otomatik uyarlanır:
 
 ```python
-GearboxConfig(stage2_pinion_teeth=31)   # varsayılan: ara dişli düzeni
-GearboxConfig(stage2_pinion_teeth=17)   # ayrı çıkış pinyonu varsa
+GearboxConfig()                          # üç dişlilik ara dişli treni (varsayılan)
+GearboxConfig(stage2_pinion_teeth=17)    # ara milde ayrı 17 dişli çıkış pinyonu
 ```
-
-`stage2_pinion_teeth` değiştirildiğinde `f_rot3`, `GMF2` ve tüm order'lar
-otomatik olarak yeniden hesaplanır. Kavrama frekansları çakışıyorsa
-(`gearbox.gmf_degenerate`) uygulama bunu **rapora not olarak yazar** ve
-kademe ayrımını GMF genliğinden değil, **TSA ile yan bant aralığından**
-(f_rot1 / f_rot2 / f_rot3) yapar.
-
-**Gerçek dişli kutusundaki ikinci kademe pinyonun diş sayısını bildirirseniz
-tek satırda düzeltilir.**
 
 ---
 
@@ -123,6 +124,37 @@ tek satırda düzeltilir.**
 > Literatürdeki (Zakrajsek/Decker) adlandırmada bu iki ismin yeri değişiktir;
 > şartnamedeki adlandırma korunmuş, indeks formülleri (FM4 → difference,
 > NA4* → residual) literatürdeki gibi bırakılmıştır.
+
+### Değişken devir (run-up / coast-down / dalgalanma)
+
+Uygulama **sabit devir varsaymaz**; tüm analiz açı tanım bölgesinde yapılır.
+Doğrulama, 60 s içinde 600 → 3000 d/dk süpüren bir run-up ile yapıldı:
+
+| Senaryo | Sonuç |
+|---|---|
+| Run-up 600→3000, sağlıklı | **Hiçbir blokta uyarı yok** |
+| Run-up 600→3000, Z1 çatlak | Blokların ≥%90'ında **Krank Dişlisi** işaretlendi |
+| Coast-down 2400→700, Z3 çatlak | Blokların ≥%90'ında **Pervane Şaftı Dişlisi** |
+| Dalgalı 1200±120 d/dk, Z2 çatlak | Tüm bloklarda **Ara Mil Dişlisi** |
+| GMF tepe konumu (658→2981 d/dk) | **Sapma 0.000 order** |
+
+Bunu mümkün kılan iki mekanizma:
+
+* **Order tracking** — bloklar zamana değil *krank turuna* göre kesilir
+  (her blok tam 32 tur). Devir değişse de bileşenler spektrumda sabit order'da
+  kalır; TSA anlamını korur.
+* **Hız kovası bazlı temel çizgiler** — NA4\* ve tüm trend indeksleri, %10
+  genişlikteki devir kovalarında ayrı ayrı biriktirilir. Bu olmasaydı devir
+  yükseldikçe analiz bandı genişleyeceği için artık varyansı doğal olarak
+  büyür, NA4\* paydası "hasar var" sanılarak dondurulur ve **sağlıklı bir
+  run-up hasar gibi görünürdü** (ölçüm: 56 bloğun 47'sinde yanlış bulgu →
+  düzeltmeden sonra 0).
+
+Ek olarak, güçlü bir lokal hasarın darbeleri komşu dişlilerin TSA'sında da
+zayıf iz bırakır (TSA senkron olmayan darbeleri ~1/√N oranında bastırır, yok
+etmez). Kural motoru bu ikincil bulguları hasar skoruna göre karşılaştırır;
+lider dişlinin yarısının altında kalanları "TSA sızıntısı" olarak işaretleyip
+bir kademe düşürür ve gerekçesine lider dişlinin adını yazar.
 
 ---
 
@@ -344,8 +376,31 @@ Qt bağımlılığı yoktur, başsız (headless) sunucuda da çalışır.
 
 ## 10. Veri formatları
 
-**İvmeölçer verisi** — en hızlı yol ham `float32` interleaved ikili dosya
-(`.f32`) + `.meta.json` yan dosyası:
+> **Canlı veri toplama yoktur.** Uygulama yalnızca kaydedilmiş dosyaları
+> okur; donanım/DAQ bağlantısı, seri port veya soket erişimi içermez.
+
+### CSV içe aktarma
+
+CSV/TXT dosyaları desteklenen ana giriş formatıdır. Dosya seçildiğinde içe
+aktarma diyaloğu açılır: kolon düzeni otomatik tanınır, tahmin edilen eşleme
+gösterilir ve gerekirse elle düzeltilir.
+
+![CSV içe aktarma diyaloğu](docs/csv_import.png)
+
+* **Zaman / sıra no kolonu otomatik tanınır ve atlanır.** `Time, X, Y, Z`
+  düzenindeki 4 kolonlu bir dosya doğrudan 3 eksene eşlenir.
+* **Örnekleme frekansı zaman kolonundan doğrulanır**; ayarlanan değerden
+  %2'den fazla saparsa uyarı verilir.
+* Kolon adlarındaki boşluklar korunur (`AccX [g]` tek kolon olarak okunur).
+* Ayırıcı (`,` `;` sekme, boşluk) otomatik bulunur.
+* Dönüştürme **akış (streaming) ile** yapılır ve önbelleğe alınır: 10 GB'lık
+  bir CSV bile sabit bellekle işlenir, ikinci açılış anlıktır.
+* Komut satırında kolonlar `--usecols 1,2,3` ile açıkça verilebilir.
+
+### İkili format (büyük kayıtlar için önerilir)
+
+En hızlı yol ham `float32` interleaved ikili dosya (`.f32`) +
+`.meta.json` yan dosyası:
 
 ```json
 {"sample_rate": 10000.0, "channels": ["X","Y","Z"], "dtype": "float32",

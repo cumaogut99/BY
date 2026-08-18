@@ -199,3 +199,39 @@ def test_health_score_decreases_with_severity():
         _gear("Z1", fm4=9.0, na4_star=15.0, fm0=10.0, slf=0.8, env_ratio=0.9)]))
     assert bad.health_score < ok.health_score
     assert bad.overall_severity == Severity.ALARM
+
+
+# ------------------------------------------------- TSA sızıntısı ayıklaması
+def test_crosstalk_finding_is_downgraded_and_explained():
+    # Z1'de güçlü hasar, Z3'te zayıf iz (TSA sızıntısı) -> tek dişli işaret edilmeli
+    rep = RuleEngine().evaluate(_input(gears=[
+        _gear("Z1", fm4=20.0, na4_star=25.0, m6a=500.0),
+        _gear("Z3", fm4=5.0, na4_star=5.5),
+    ]))
+    by_gear = {f.component.split(" (")[0]: f for f in rep.findings
+               if f.code == "R4_LOCAL_TOOTH_CRACK"}
+    assert by_gear["Krank Dişlisi"].severity == Severity.ALARM
+    weak = by_gear["Pervane Şaftı Dişlisi"]
+    assert weak.severity < Severity.ALARM
+    assert any("sızıntı" in e for e in weak.evidence)
+    assert any("Krank Dişlisi" in e for e in weak.evidence)
+
+
+def test_comparable_damage_on_two_gears_is_not_suppressed():
+    # aynı kavramanın iki dişlisi benzer seviyede hasarlıysa ikisi de raporlanır
+    rep = RuleEngine().evaluate(_input(gears=[
+        _gear("Z1", fm4=9.0, na4_star=9.0),
+        _gear("Z2", fm4=8.5, na4_star=8.5),
+    ]))
+    cracks = [f for f in rep.findings if f.code == "R4_LOCAL_TOOTH_CRACK"]
+    assert len(cracks) == 2
+    assert all(f.severity == Severity.ALARM for f in cracks)
+    assert not any("sızıntı" in e for f in cracks for e in f.evidence)
+
+
+def test_speed_bin_note_when_operating_point_is_new():
+    data = _input(gears=[_gear("Z1")])
+    data.speed_bin_label = "1200-1320 d/dk"
+    data.blocks_in_speed_bin = 1
+    rep = RuleEngine().evaluate(data)
+    assert any("çalışma noktasında" in n for n in rep.notes)

@@ -102,3 +102,89 @@ def test_profile_rejects_bad_input():
         RpmProfile([0.0], [100.0])
     with pytest.raises(ValueError):
         RpmProfile([0.0, 1.0], [100.0, -5.0])
+
+
+# --------------------------------------------- gerçek dünya CSV düzenleri
+def test_sniff_detects_time_column_and_sample_rate(tmp_path):
+    from vibrodiag.io.ingest import sniff_text_file
+    csv = tmp_path / "olcum.csv"
+    with open(csv, "w") as fh:
+        fh.write("Time [s],AccX [g],AccY [g],AccZ [g]\n")
+        for i in range(50):
+            fh.write(f"{i / 10000.0:.6f},0.1,0.2,0.3\n")
+    fmt = sniff_text_file(csv)
+    assert fmt.n_cols == 4
+    assert fmt.delimiter == ","
+    assert fmt.time_column == 0
+    assert fmt.sample_rate == pytest.approx(10_000.0, rel=1e-3)
+    assert fmt.data_columns == [1, 2, 3]
+    # boşluk içeren kolon adları parçalanmamalı
+    assert fmt.header == ["Time [s]", "AccX [g]", "AccY [g]", "AccZ [g]"]
+
+
+def test_time_column_is_dropped_automatically(tmp_path):
+    data = np.random.randn(400, 3).astype(np.float32)
+    csv = tmp_path / "with_time.csv"
+    with open(csv, "w") as fh:
+        fh.write("t,X,Y,Z\n")
+        for i, row in enumerate(data):
+            fh.write("%.6f,%.5f,%.5f,%.5f\n" % (i / 10_000.0, *row))
+    src = text_to_binary(csv, tmp_path / "o.f32", 10_000.0, ("X", "Y", "Z"))
+    assert src.n_samples == 400
+    np.testing.assert_allclose(src.read(0, 400), data, atol=1e-4)
+
+
+def test_index_column_is_detected_but_not_used_for_sample_rate(tmp_path):
+    from vibrodiag.io.ingest import sniff_text_file
+    csv = tmp_path / "idx.csv"
+    with open(csv, "w") as fh:
+        fh.write("n,X,Y,Z\n")
+        for i in range(40):
+            fh.write(f"{i},0.1,0.2,0.3\n")
+    fmt = sniff_text_file(csv)
+    assert fmt.index_column == 0
+    assert fmt.time_column is None
+    assert fmt.sample_rate is None          # sıra no'dan Fs türetilemez
+    assert fmt.data_columns == [1, 2, 3]
+
+
+def test_no_time_column_when_first_column_is_vibration(tmp_path):
+    from vibrodiag.io.ingest import sniff_text_file
+    csv = tmp_path / "plain.csv"
+    rng = np.random.default_rng(0)
+    with open(csv, "w") as fh:
+        for row in rng.standard_normal((40, 3)):
+            fh.write("%.5f,%.5f,%.5f\n" % tuple(row))
+    fmt = sniff_text_file(csv)
+    assert fmt.time_column is None and fmt.index_column is None
+    assert fmt.data_columns == [0, 1, 2]
+
+
+def test_usecols_overrides_detection(tmp_path):
+    data = np.random.randn(200, 5).astype(np.float32)
+    csv = tmp_path / "many.csv"
+    with open(csv, "w") as fh:
+        for row in data:
+            fh.write(",".join("%.5f" % v for v in row) + "\n")
+    src = text_to_binary(csv, tmp_path / "sel.f32", 10_000.0, ("X", "Y", "Z"),
+                         usecols=[4, 2, 0])
+    np.testing.assert_allclose(src.read(0, 200)[:, 0], data[:, 4], atol=1e-4)
+    np.testing.assert_allclose(src.read(0, 200)[:, 2], data[:, 0], atol=1e-4)
+
+
+def test_column_mismatch_gives_actionable_error(tmp_path):
+    csv = tmp_path / "wide.csv"
+    with open(csv, "w") as fh:
+        for _ in range(20):
+            fh.write("0.1,0.2,0.3,0.4,0.5,0.6\n")
+    with pytest.raises(ValueError, match="usecols"):
+        text_to_binary(csv, tmp_path / "x.f32", 10_000.0, ("X", "Y", "Z"))
+
+
+def test_cache_key_depends_on_column_selection(tmp_path):
+    from vibrodiag.io.ingest import cached_binary_path
+    csv = tmp_path / "c.csv"
+    csv.write_text("\n".join("1,2,3,4" for _ in range(30)))
+    a = cached_binary_path(csv, tmp_path, usecols=[1, 2, 3])
+    b = cached_binary_path(csv, tmp_path, usecols=[0, 1, 2])
+    assert a != b

@@ -104,6 +104,8 @@ class DiagnosticInput:
     gmf_degenerate: bool = False
     n_blocks_seen: int = 0
     steady_speed: bool = True
+    speed_bin_label: str = ""        # mevcut çalışma noktası (devir kovası)
+    blocks_in_speed_bin: int = 0     # bu çalışma noktasında görülen blok sayısı
 
 
 # --------------------------------------------------------------------------
@@ -222,6 +224,7 @@ class RuleEngine:
             findings.extend(self._rule_tooth_breakage(g, data))
 
         findings.extend(self._rule_global_impulsive(data))
+        self._resolve_gear_crosstalk(findings, data)
 
         if data.gmf_degenerate:
             notes.append(
@@ -231,7 +234,14 @@ class RuleEngine:
         if not data.steady_speed:
             notes.append("Blok içinde devir kararsız; order takibi uygulandı, "
                          "genlikler yine de temkinli yorumlanmalıdır.")
-        if data.n_blocks_seen < self.th.min_blocks_for_trend:
+        if data.speed_bin_label and data.blocks_in_speed_bin < self.th.min_blocks_for_trend:
+            notes.append(
+                f"Bu çalışma noktasında ({data.speed_bin_label}) yalnızca "
+                f"{data.blocks_in_speed_bin} blok birikti. Trend ve NA4* temel çizgileri "
+                f"hız kovası bazında tutulur; devir taramasında trend kuralları ancak "
+                f"aynı devir aralığına yeterince blok düştüğünde devreye girer."
+            )
+        elif data.n_blocks_seen < self.th.min_blocks_for_trend:
             notes.append(
                 f"Trend kuralları için en az {self.th.min_blocks_for_trend} blok gerekir "
                 f"(şu an {data.n_blocks_seen}); aşınma/ilerleme kuralları kısıtlı çalışıyor."
@@ -515,6 +525,63 @@ class RuleEngine:
                            "gevşeklik de değerlendirilmeli.",
             confidence=0.4,
         )]
+
+    # --- dişli ayrımı: TSA sızıntısını lider dişliye bağla ------------------
+    def _resolve_gear_crosstalk(
+        self, findings: List[Finding], data: DiagnosticInput
+    ) -> None:
+        """Birden fazla dişli hasar bildirdiğinde ikincil olanları ayıklar.
+
+        TSA, hedef şaftla senkron olmayan darbeleri ~1/sqrt(N) oranında
+        bastırır ama sıfırlamaz. Bu yüzden GÜÇLÜ bir lokal hasar, komşu
+        dişlilerin TSA'sında da zayıf bir iz bırakır ve o dişliler için de
+        eşik aşılabilir.
+
+        Gerçek hasar, kendi dişlisinde belirgin şekilde EN YÜKSEK indeksleri
+        üretir. Bu yüzden hasar skoru lider dişlinin belirli bir oranının
+        altında kalan bulgular "sızıntı" olarak işaretlenir, bir kademe
+        düşürülür ve gerekçesine liderin adı yazılır. Böylece rapor tek bir
+        dişliyi işaret eder, kanıt zinciri de görünür kalır.
+        """
+        th = self.th
+        scores: Dict[str, float] = {}
+        names: Dict[str, str] = {}
+        for g in data.gears:
+            ci = g.indicators
+            scores[g.gear_key] = max(
+                ci.fm4 / max(th.fm4_warn, 1e-9),
+                ci.na4_star / max(th.na4_warn, 1e-9),
+                ci.m6a / max(th.m6a_warn, 1e-9),
+            )
+            names[g.gear_key] = g.gear_name
+
+        gear_findings = [f for f in findings
+                         if f.code in ("R4_LOCAL_TOOTH_CRACK", "R5_TOOTH_BREAKAGE")]
+        if len(gear_findings) < 2 or not scores:
+            return
+
+        leader_key = max(scores, key=lambda k: scores[k])
+        leader_score = scores[leader_key]
+        if leader_score <= 0:
+            return
+
+        for f in gear_findings:
+            key = next((g.gear_key for g in data.gears
+                        if g.gear_name in f.component), None)
+            if key is None or key == leader_key:
+                continue
+            ratio = scores[key] / leader_score
+            if ratio >= th.crosstalk_ratio:
+                continue
+            f.severity = max(Severity.WATCH, f.severity - 1)
+            f.confidence *= 0.5
+            f.evidence.append(
+                f"Hasar göstergeleri {names[leader_key]} dişlisinde "
+                f"{1 / max(ratio, 1e-6):.1f} kat daha yüksek -> bu bulgu büyük olasılıkla "
+                f"TSA sızıntısıdır (senkron olmayan darbeler tam bastırılamaz); "
+                f"şiddet bir kademe düşürüldü"
+            )
+        findings.sort(key=lambda x: (-x.severity, -x.confidence))
 
     # --- sağlık skoru -------------------------------------------------------
     @staticmethod

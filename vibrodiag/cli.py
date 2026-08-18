@@ -66,9 +66,12 @@ def cmd_simulate(args: argparse.Namespace) -> int:
 def _open_inputs(args: argparse.Namespace, cfg: AppConfig):
     data_path = Path(args.data)
     if data_path.suffix.lower() in (".csv", ".txt", ".tsv"):
+        usecols = ([int(c) for c in args.usecols.split(",")]
+                   if getattr(args, "usecols", None) else None)
         source = ensure_binary(
             data_path, cfg.cache_dir, cfg.acquisition.sample_rate,
             channel_names=cfg.acquisition.channels,
+            usecols=usecols,
             progress=lambda p, m: print(f"\r  {m}: %{p * 100:.0f}", end="", flush=True),
         )
         print()
@@ -194,6 +197,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--constant-rpm", type=float, default=None)
     a.add_argument("--config", default=None)
     a.add_argument("--csv", default=None, help="blok bazlı indeks trendini yaz")
+    a.add_argument("--usecols", default=None,
+                   help="CSV kolon indeksleri (örn. 1,2,3). Verilmezse zaman/sıra "
+                        "kolonu otomatik atlanır.")
     a.add_argument("--max-blocks", type=int, default=None)
     a.add_argument("--revs-per-block", type=int, default=None)
     a.add_argument("-v", "--verbose", action="store_true")

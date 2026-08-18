@@ -9,7 +9,7 @@ arasında büyük veri kopyalanmaz.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from PySide6 import QtCore
 
@@ -29,24 +29,30 @@ class LoaderWorker(QtCore.QObject):
     failed = QtCore.Signal(str)
     finished = QtCore.Signal()
 
-    def __init__(self, path: str, config: AppConfig):
+    def __init__(self, path: str, config: AppConfig,
+                 usecols: Optional[Sequence[int]] = None,
+                 sample_rate: Optional[float] = None):
         super().__init__()
         self.path = Path(path)
         self.config = config
+        self.usecols = usecols
+        self.sample_rate = sample_rate
 
     @QtCore.Slot()
     def run(self) -> None:
         try:
             acq = self.config.acquisition
+            fs = self.sample_rate or acq.sample_rate
             if self.path.suffix.lower() in (".csv", ".txt", ".tsv"):
                 src = ensure_binary(
-                    self.path, self.config.cache_dir, acq.sample_rate,
+                    self.path, self.config.cache_dir, fs,
                     channel_names=acq.channels,
+                    usecols=self.usecols,
                     progress=lambda p, m: self.progress.emit(p, m),
                 )
             else:
                 self.progress.emit(0.5, "Bellek eşlemesi açılıyor")
-                src = open_source(self.path, acq.sample_rate, acq.channels)
+                src = open_source(self.path, fs, acq.channels)
             self.progress.emit(1.0, "Hazır")
             self.loaded.emit(src)
         except Exception as exc:                      # noqa: BLE001 - UI'ya iletilir

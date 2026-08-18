@@ -96,6 +96,13 @@ class Thresholds:
     envelope_alarm_dominance: float = 0.55
     sk_impulsive: float = 3.0           # spectral kurtosis darbelilik eşiği
 
+    # --- dişli ayrımı ---
+    # TSA, senkron olmayan darbeleri ~1/sqrt(N) oranında bastırır; tam
+    # yok etmez. Bu yüzden GÜÇLÜ bir lokal hasar, komşu dişlilerin TSA'sında
+    # da zayıf bir iz bırakır. Lider dişlinin hasar skorunun bu oranından
+    # düşük kalan bulgular "sızıntı" kabul edilip bir kademe düşürülür.
+    crosstalk_ratio: float = 0.5
+
     # --- genel ---
     min_blocks_for_trend: int = 5
     # Kalıcılık (persistence): bir bulgu tam şiddetiyle raporlanmadan önce

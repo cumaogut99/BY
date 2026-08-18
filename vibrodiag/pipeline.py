@@ -52,6 +52,8 @@ from .indicators import (
     TrendTracker,
     basic_stats,
     gear_indicators,
+    speed_bin_index,
+    speed_bin_label,
 )
 from .io.sources import SignalSource
 from .io.tacho import RpmProfile
@@ -89,6 +91,7 @@ class BlockResult:
     report: Optional[DiagnosticReport] = None
     primary_channel: str = ""
     markers: Tuple[FrequencyMarker, ...] = ()
+    speed_bin_label: str = ""
     elapsed_ms: float = 0.0
 
     @property
@@ -158,6 +161,9 @@ class DiagnosticPipeline:
         )
         self._trends = TrendTracker(window=256, baseline_blocks=8)
         self._channel_harmonic_fits: Dict[str, HarmonicFit] = {}
+        # Trend ve NA4* temel çizgileri HIZ KOVASI bazında tutulur; devir
+        # taramasında (run-up/coast-down) hız değişimi hasar sanılmaz.
+        self._speed_bin: int = 0
         self._na4: Dict[str, Na4StarTracker] = {}
         self._n_seen = 0
 
@@ -277,6 +283,8 @@ class DiagnosticPipeline:
             tsa = compute_tsa(rb)
             shaft_tsa[shaft.key] = tsa
             res.tsa[shaft.key] = tsa
+        self._speed_bin = speed_bin_index(block.mean_rpm, ana.speed_bin_pct)
+        res.speed_bin_label = speed_bin_label(self._speed_bin, ana.speed_bin_pct)
         res.indicators, res.gear_signals, res.trends = self._gear_analysis(shaft_tsa)
 
         # krank TSA'sı açı dalga formu olarak gösterilir
@@ -338,7 +346,10 @@ class DiagnosticPipeline:
                 shaft_harmonics=ana.shaft_harmonics,
                 sideband_count=ana.sideband_count,
             )
-            tracker = self._na4.setdefault(gear.key, Na4StarTracker())
+            # temel çizgi anahtarına hız kovası da girer
+            tracker = self._na4.setdefault(
+                f"{gear.key}@{self._speed_bin}", Na4StarTracker()
+            )
             ci = gear_indicators(
                 gs,
                 gear_key=gear.key,
@@ -351,7 +362,9 @@ class DiagnosticPipeline:
             sigs[gear.key] = gs
             inds[gear.key] = ci
             trends[gear.key] = {
-                m: self._trends.update(f"{gear.key}.{m}", getattr(ci, m))
+                m: self._trends.update(
+                    f"{gear.key}.{m}@{self._speed_bin}", getattr(ci, m)
+                )
                 for m in _TRACKED_METRICS
             }
         return inds, sigs, trends
@@ -416,7 +429,7 @@ class DiagnosticPipeline:
             ))
 
         prim = res.channel_stats.get(res.primary_channel, BasicStats())
-        rms_trend = self._trends.update("overall.rms", prim.rms)
+        rms_trend = self._trends.update(f"overall.rms@{self._speed_bin}", prim.rms)
         data = DiagnosticInput(
             kinematics=kin,
             gears=gears,
@@ -430,9 +443,19 @@ class DiagnosticPipeline:
             gmf_degenerate=gb.gmf_degenerate,
             n_blocks_seen=self._n_seen + 1,
             steady_speed=res.block.steady,
+            speed_bin_label=res.speed_bin_label,
+            blocks_in_speed_bin=self._blocks_in_bin(),
         )
         return self.stabilizer.apply(self.rules.evaluate(data))
 
+
+    def _blocks_in_bin(self) -> int:
+        """Mevcut hız kovasında şimdiye kadar görülen blok sayısı."""
+        key = next((k for k in self._na4 if k.endswith(f"@{self._speed_bin}")), None)
+        if key is None:
+            return 0
+        hist = self._trends.history(f"Z1.rms@{self._speed_bin}")
+        return int(hist.size)
 
     # --- zarf spektrumunda şaft ayrımı --------------------------------------
     def _envelope_shaft_shares(
