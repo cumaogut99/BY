@@ -1,0 +1,10 @@
+# Çekirdek analiz (GUI olmadan da yeterli)
+numpy>=1.24
+scipy>=1.10
+
+# Grafik arayüz
+PySide6>=6.5
+pyqtgraph>=0.13
+
+# Geliştirme / test
+pytest>=7.0

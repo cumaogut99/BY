@@ -1,1 +1,366 @@
-# BY
+# VibroDiag — Dişli Kutusu Titreşim Analizi ve Arıza Teşhis Sistemi
+
+Krank Mili → Ara Mil → Pervane Şaftı dişli kutusu için **titreşim tabanlı arıza
+teşhis uygulaması**. Makine öğrenmesi **kullanılmaz**: her sonuç kinematik
+hesaplamalar, sinyal işleme ve açıkça yazılmış kural setleriyle deterministik
+olarak üretilir; her bulgu "hangi dişli / hangi şaft" ve "neden" bilgisini taşır.
+
+---
+
+## 1. Hızlı başlangıç
+
+```bash
+pip install -r requirements.txt
+
+# Sentetik test verisi üret (Ara Mil dişlisinde lokal çatlak)
+python -m vibrodiag.cli simulate --out data/sim.f32 --duration 60 \
+       --rpm 1200 --rpm-end 1400 --fault local_crack:Z2:1.2
+
+# Komut satırından analiz + trend CSV
+python -m vibrodiag.cli analyze --data data/sim.f32 --rpm data/sim.rpm.csv --csv trend.csv
+
+# Grafik arayüz
+python run.py --data data/sim.f32 --rpm data/sim.rpm.csv
+```
+
+Kinematik frekansları görmek için:
+
+```bash
+python -m vibrodiag.cli info --rpm 1800
+```
+
+---
+
+## 2. Sistem ve kinematik
+
+| Büyüklük | Değer |
+|---|---|
+| İvmeölçer | 3 eksen (X, Y, Z), $F_s$ = 10 kHz |
+| Tahrik | Krank Mili (giriş) → Ara Mil → Pervane Şaftı (çıkış) |
+| Z1 (krank dişlisi) | 29 diş |
+| Z2 (ara mil dişlisi) | 31 diş |
+| Z3 (pervane şaftı dişlisi) | 49 diş |
+| Devir girişi | Düşük örnekleme hızlı krank devri (RPM) serisi |
+
+Türetilen frekanslar:
+
+```
+f_rot1 = RPM / 60
+f_rot2 = f_rot1 · (29/31)
+f_rot3 = f_rot2 · (31/49) = f_rot1 · (29/49)
+GMF1   = f_rot1 · 29
+GMF2   = f_rot2 · 31 = f_rot3 · 49
+```
+
+### ⚠ Şartnamedeki kinematik tutarsızlık ve çözümü
+
+Şartnamede hem `f_rot3 = f_rot1 · (29/49)` hem de `GMF2 = f_rot2 · 49`
+verilmişti. Bu ikisi aynı anda doğru olamaz:
+
+* `f_rot3 = f_rot1 · 29/49` oranı, ara milin ikinci kademe pinyonunun
+  **31 dişli** olmasını gerektirir — yani tek bir dişli her iki kademeye de
+  giriyor (**ara dişli / idler düzeni**). Bu düzende
+  `GMF2 = f_rot2 · 31 = f_rot3 · 49 = GMF1`, yani iki kademenin kavrama
+  frekansı **çakışır** (idler düzeninin bilinen bir özelliğidir).
+* `GMF2 = f_rot2 · 49` ifadesi ise ara mil üzerindeki çıkış pinyonunun
+  **49 dişli** olmasını gerektirir; o durumda `f_rot3` oranı da değişir
+  (`Z3` bilinmeyen olurdu ve tam sayı çıkmıyor).
+
+Uygulama, şartnamedeki **devir oranını** esas alır (ölçülebilir ve doğrulanabilir
+olan budur) ve ikinci kademe pinyon diş sayısını serbest bırakır:
+
+```python
+GearboxConfig(stage2_pinion_teeth=31)   # varsayılan: ara dişli düzeni
+GearboxConfig(stage2_pinion_teeth=17)   # ayrı çıkış pinyonu varsa
+```
+
+`stage2_pinion_teeth` değiştirildiğinde `f_rot3`, `GMF2` ve tüm order'lar
+otomatik olarak yeniden hesaplanır. Kavrama frekansları çakışıyorsa
+(`gearbox.gmf_degenerate`) uygulama bunu **rapora not olarak yazar** ve
+kademe ayrımını GMF genliğinden değil, **TSA ile yan bant aralığından**
+(f_rot1 / f_rot2 / f_rot3) yapar.
+
+**Gerçek dişli kutusundaki ikinci kademe pinyonun diş sayısını bildirirseniz
+tek satırda düzeltilir.**
+
+---
+
+## 3. Sinyal işleme hattı
+
+```
+ memmap ham veri (5–10 GB, diskte kalır)
+        │
+        ├─▶ blok planı (krank turu cinsinden, örtüşmeli)
+        │
+        ▼
+ [1] Açısal yeniden örnekleme (Order Tracking)
+        │   θ(t) = ∫ RPM/60 dt  (tacho serisinde bir kez, PCHIP ile her yere)
+        │   eşit açısal ızgara → ters dönüşüm → kübik enterpolasyon
+        │   + açısal aliasing öncesi alçak geçiren filtre
+        ▼
+ [2] TSA — şaft başına (S1, S2, S3)
+        │   diğer şaftların artıkları LS ile temizlenir (kritik, bkz. §6)
+        ▼
+ [3] Ayrıştırma: Regular / Difference / Residual  (tam bin maskeleri)
+        ▼
+ [4] Sağlık indeksleri: RMS, Peak, Crest, Kurtosis,
+        │                FM0, FM4, M6A, M8A, NA4*, SLF, ER
+        ▼
+ [5] Fast Kurtogram → optimum (f_c, BW) → Hilbert zarfı
+        │   zarf krank açısına yeniden örneklenir → ORDER ekseninde zarf spektrumu
+        ▼
+ [6] Kural tabanlı çıkarım motoru → bulgular + sağlık skoru
+```
+
+### Ayrıştırma tanımları
+
+| Sinyal | İçerik |
+|---|---|
+| **Regular** | f_rot harmonikleri + GMF harmonikleri |
+| **Difference** | TSA − Regular |
+| **Residual** | Difference − (GMF çevresindeki f_rot aralıklı yan bantlar) |
+
+> Literatürdeki (Zakrajsek/Decker) adlandırmada bu iki ismin yeri değişiktir;
+> şartnamedeki adlandırma korunmuş, indeks formülleri (FM4 → difference,
+> NA4* → residual) literatürdeki gibi bırakılmıştır.
+
+---
+
+## 4. Sağlık indeksleri
+
+| İndeks | Tanım | Sağlıklı referans | Neyi yakalar |
+|---|---|---|---|
+| **FM0** | PP(TSA) / Σ A(n·GMF) | ~2–3 | Büyük diş kırığı / kopma |
+| **FM4** | kurtosis(difference) | ≈ 3 | Erken lokal diş çatlağı |
+| **M6A** | N²·Σd⁶/(Σd²)³ | ≈ 15 | Pitting / mikro çatlak |
+| **M8A** | N³·Σd⁸/(Σd²)⁴ | ≈ 105 | Pitting (daha duyarlı, daha gürültülü) |
+| **NA4\*** | m₄(residual) / (dondurulmuş temel varyans)² | ≈ 3 | Hasar ilerlemesi trendi |
+| **SLF** | Σ yan bant genliği / Σ GMF genliği | < 0.1 | Modülasyon (lokal hasar) |
+| **ER** | σ(difference) / σ(regular) | < 0.3 | Genel bozulma |
+
+**NA4\***: standart NA4'ün paydası her blokta güncellenir ve hasar ilerledikçe
+indeks doygunlaşır. NA4\* paydayı, hasar belirtisi görüldüğü anda (varyans temel
+çizginin 1.5 katını aştığında) **dondurur**; böylece indeks hasar büyüdükçe
+artmaya devam eder.
+
+**M6A/M8A tek başına teşhis tetiklemez.** 6. ve 8. dereceden momentlerin örnek
+varyansı çok büyüktür ve sağlıklı gürültüde de eşik aşabilirler; bu yüzden
+yalnızca **destekleyici kanıt** olarak kullanılırlar (birincil tetikleyiciler
+FM4 ve NA4\*).
+
+---
+
+## 5. Kural tabanlı çıkarım motoru
+
+| Kural | Teşhis | Tetikleme koşulu |
+|---|---|---|
+| **R1** | Şaft Balanssızlığı | Radyal 1x f_rot / toplam RMS > %60 **ve** 2x baskın değil |
+| **R2** | Şaft Eğikliği / Kaçıklık | 2x/1x ≥ 0.5 **veya** eksenel/radyal 1x ≥ 0.5 |
+| **R3** | Genel Diş Yüzeyi Aşınması | GMF genliği yükseliyor **ve** RMS artıyor **ve** FM4 ≈ 3 |
+| **R4** | Lokal Diş Çatlağı | FM4 > 4.5 **veya** NA4\* > 5 (+ M6A/M8A/SLF destekleyici) |
+| **R5** | İlerlemiş Diş Kırığı | {FM0 yüksek, SLF > 0.6, zarfta f_rot baskın} → en az 2/3 |
+| **R6** | Darbeli titreşim (destekleyici) | Crest / Kurtosis / Spectral Kurtosis yüksek |
+
+### Hangi dişli arızalı?
+
+Teşhis üç bağımsız kanıtı birleştirir:
+
+1. **TSA yalıtımı** — her dişlinin indeksleri, o dişlinin bağlı olduğu şaftın
+   TSA sinyalinden hesaplanır. TSA, o şaftla senkron olmayan her şeyi bastırır.
+2. **Yan bant aralığı** — GMF çevresindeki yan bantların aralığı
+   (f_rot1 / f_rot2 / f_rot3) hangi dişlinin modülasyon ürettiğini söyler.
+3. **Zarf spektrumu payı** — her şaftın ilk 4 dönüş harmoniği toplanır ve
+   şaftlar arasında normalize edilir; gerçek modülasyonda ilgili şaft belirgin
+   şekilde öne geçer (sağlıklı durumda paylar birbirine yakındır).
+
+Örnek çıktı:
+
+```
+GENEL DURUM: ALARM  (Sağlık skoru: 53/100)
+------------------------------------------------------------
+DURUM: ALARM - Ara Mil Dişlisi (ara dişli) (Z=31, GMF1+GMF2): Lokal Diş Çatlağı / Erken Safha Hasar
+  Neden: FM4 = 16.54 (eşik > 4.5) | NA4* = 18.49 (eşik > 5.0) | M6A = 425.2 | M8A = 13105.9
+  Öneri: İlgili dişlinin diş dibi bölgesi endoskop ile kontrol edilmeli.
+```
+
+### Kalıcılık (persistence) filtresi
+
+Titreşim indeksleri blok bazında doğal olarak saçılır; gerçek hasar ise
+**kalıcıdır**. Bir bulgu, son 5 bloğun en az 3'ünde görülmediyse şiddeti bir
+kademe düşürülür ve raporda "doğrulama bekleniyor" notu eklenir. Bu, tek
+bloktaki istatistiksel sıçramaların alarm üretmesini engeller.
+
+Tüm eşikler `vibrodiag/diagnosis/thresholds.py` içindedir ve JSON'dan
+yüklenebilir:
+
+```python
+from vibrodiag.diagnosis.thresholds import Thresholds
+th = Thresholds.load("esikler.json")
+```
+
+---
+
+## 6. Büyük dosya mimarisi (5–10 GB)
+
+Ölçüm — **2 GB dosya, 10.850 blok** (bkz. `scripts/benchmark_large.py`):
+
+| Ölçüt | Değer |
+|---|---|
+| Dosya açma | **0.3 ms** (bellek eşleme) |
+| Blok başına analiz | **140 ms** (3 kanal, tam hat) |
+| İşleme hızı | **10.2× gerçek zaman** |
+| Özel bellek (Private_Dirty) artışı | **+76 MB — blok 0'dan 10.850'ye kadar SABİT** |
+
+Mimari kararlar:
+
+* **Veri diskte kalır.** `np.memmap` ile sayfalanır; `read()` yalnızca istenen
+  bloğu kopyalar ve istenirse önceden ayrılmış tampona yazar (`out=`) → blok
+  döngüsünde sıfır ek tahsis.
+* **Hiçbir aşamada tam kayıt boyutunda dizi oluşturulmaz.** θ(t) integrali
+  küçük tacho serisinde bir kez alınır; ters dönüşüm sabit boyutlu ızgarada
+  yapılır. Blok analizinin belleği O(blok), kayıt boyutundan bağımsızdır.
+* **CSV/metin dosyaları akış (streaming) ile dönüştürülür** ve önbelleğe
+  alınır (`ensure_binary`); 10 GB CSV bile sabit bellekle işlenir.
+* **Trend durumu yalnızca skaler biriktirir** (kayan pencere + NA4\* temel çizgisi).
+* **UI'ya giden diziler zaten seyreltilmiştir** — min/max seyreltme kullanılır,
+  böylece nokta sayısı sabitken transient darbeler kaybolmaz.
+* **Arayüz halka tamponda (ring buffer) son 240 bloğu tutar**; saatlerce süren
+  kayıtlarda bile arayüz belleği sabit kalır.
+* **Tüm ağır iş QThread'de**; UI hiçbir zaman bloklanmaz.
+
+### İki kritik doğruluk düzeltmesi
+
+Sentetik doğrulamada iki sistematik yanlış-alarm kaynağı bulundu ve giderildi:
+
+1. **Pencere sızıntısı → sahte balanssızlık.** Şaft order'ları çok yakındır
+   (1.000 / 0.935 / 0.592). Blok çözünürlüğü 1/32 order iken, güçlü bir 1x
+   bileşenin Hann sızıntısı komşu şaftın order'ında **8.6 kat** abartılı genlik
+   üretiyordu. Çözüm: genlikler FFT bin'inden değil, tüm kinematik order'ların
+   **ortak en küçük kareler uydurmasından** okunur (`dsp/harmonic.py`).
+2. **TSA artığı → sahte diş çatlağı.** Diğer şaftların bileşenleri, hedef şaftın
+   çerçevesinde tam sayı olmayan order'lardadır; TSA bunları tam bastıramaz ve
+   kalan artık difference sinyalinde sahte darbe üretir (FM4 ≈ 3 yerine ≈ 11
+   ölçülüyordu). Çözüm: bu bileşenler kinematikten bilindiği için TSA öncesinde
+   LS ile temizlenir; hedef şaftın kendi bileşenleri modele dahil edilip
+   çıkarılmaz (çapraz konuşma 9×10⁻³ → 7×10⁻¹⁴).
+
+---
+
+## 7. Arayüz
+
+![VibroDiag arayüzü](docs/arayuz.png)
+
+*Ara Mil dişlisinde (Z=31) lokal diş çatlağı senaryosu: indeks tablosunda
+FM4=17.71 ve NA4\*=20.61 kırmızı, teşhis kutusunda hatalı dişli adıyla
+raporlanıyor.*
+
+```
++---------------------------------------+--------------------------+
+| 1. Zaman/Açı dalga formu              | Sağlık skoru (renkli)    |
+|    (ham sinyal veya TSA)              | İndeks tablosu           |
++---------------------------------------|  (yeşil/sarı/turuncu/    |
+| 2. Order spektrumu                    |   kırmızı hücreler)      |
+|    f_rot1/2/3, GMF1/GMF2 + yan bant   |                          |
+|    işaretçileri otomatik çizilir      | Teşhis / çıkarım metni   |
++---------------------------------------|                          |
+| 3. Fast Kurtogram ısı haritası        | Kinematik frekanslar     |
+|    (maksimum SK noktası işaretli)     |                          |
++---------------------------------------| İndeks trend grafiği     |
+| 4. Zarf spektrumu (order ekseninde)   |                          |
++---------------------------------------+--------------------------+
+| Blok gezinme kaydırıcısı | canlı takip | ilerleme çubuğu          |
++------------------------------------------------------------------+
+```
+
+**Araç çubuğu seçenekleri**
+
+* **Kanal** — order spektrumunun gösterileceği eksen (X/Y/Z).
+* **Dalga formu** — ham zaman sinyali ↔ TSA (açı serisi).
+* **Yan bant işaretçileri** — GMF çevresindeki f_rot aralıklı çizgiler.
+* **Log ölçek** — spektrum genliklerini logaritmik gösterir; küçük yan bantlar
+  ve yapısal rezonans belirginleşir:
+
+![Logaritmik ölçek](docs/arayuz_log.png)
+
+Order spektrumu açısal Nyquist'in %80'ine kadar hesaplanır; varsayılan görünüm
+kavrama bölgesine odaklanır, fare tekerleğiyle rezonans bölgesine kadar
+uzaklaştırılabilir. Blok kaydırıcısı ile geçmiş bloklar incelenebilir
+("Canlı takip" kapatılarak).
+
+---
+
+## 8. Proje yapısı
+
+```
+vibrodiag/
+├── config.py              # dişli kutusu / edinim / analiz konfigürasyonu
+├── kinematics.py          # frekans ve order hesapları, spektrum işaretçileri
+├── indicators.py          # FM0, FM4, M6A, M8A, NA4*, SLF + trend takibi
+├── pipeline.py            # blok bazlı analiz hattı (orkestrasyon)
+├── simulate.py            # sentetik veri üreteci (hata enjeksiyonlu)
+├── cli.py                 # komut satırı arayüzü
+├── io/
+│   ├── sources.py         # bellek eşlemeli sinyal kaynakları
+│   ├── ingest.py          # CSV/metin → memmap akış dönüşümü
+│   └── tacho.py           # devir profili, açı entegrasyonu
+├── dsp/
+│   ├── order_tracking.py  # açısal yeniden örnekleme
+│   ├── tsa.py             # zaman senkron ortalama
+│   ├── decomposition.py   # regular / difference / residual
+│   ├── harmonic.py        # LS harmonik kestirimi (sızıntısız genlik)
+│   ├── kurtogram.py       # fast kurtogram / spectral kurtosis
+│   ├── envelope.py        # Hilbert zarfı, zarf spektrumu
+│   ├── spectrum.py        # order spektrumu, min/max seyreltme
+│   └── filters.py         # SOS filtre yardımcıları
+├── diagnosis/
+│   ├── thresholds.py      # tüm eşikler (JSON'a kaydedilebilir)
+│   └── rules.py           # R1–R6 kural setleri + kalıcılık filtresi
+└── ui/
+    ├── main_window.py     # ana pencere
+    ├── plots.py           # 4 grafik paneli
+    ├── panels.py          # teşhis panosu
+    └── workers.py         # arka plan iş parçacıkları
+```
+
+---
+
+## 9. Test
+
+```bash
+python -m pytest tests -q                      # 86 test (Qt yoksa 80 + 1 atlanır)
+python scripts/benchmark_large.py --size-gb 2  # bellek/hız kıyaslaması
+```
+
+Test kapsamı: kinematik doğrulama, akış dönüşümü, devir entegrasyonu, order
+tracking (devir rampasında order kilitlenmesi), TSA bastırma oranı, ayrıştırma
+tamlığı, LS kestirim doğruluğu, kurtogram/zarf, indeks referans değerleri,
+kural motoru, arayüz duman testleri ve **uçtan uca hata → doğru dişli**
+senaryoları (her dişli ve her şaft için ayrı ayrı doğrulanır).
+
+Arayüz testleri Qt kurulu değilse otomatik atlanır — çekirdek analiz katmanının
+Qt bağımlılığı yoktur, başsız (headless) sunucuda da çalışır.
+
+---
+
+## 10. Veri formatları
+
+**İvmeölçer verisi** — en hızlı yol ham `float32` interleaved ikili dosya
+(`.f32`) + `.meta.json` yan dosyası:
+
+```json
+{"sample_rate": 10000.0, "channels": ["X","Y","Z"], "dtype": "float32",
+ "n_samples": 166666666, "layout": "interleaved"}
+```
+
+`.npy` ve CSV/TXT de desteklenir; CSV ilk açılışta akışla `.f32`'ye çevrilip
+önbelleğe alınır (`~/.vibrodiag/cache`).
+
+**Devir verisi** — iki kolonlu CSV:
+
+```csv
+time_s,rpm
+0.000,1198.4
+0.050,1201.7
+```
+
+Tacho darbe zamanları varsa `rpm_from_tacho_pulses()` kullanılabilir.

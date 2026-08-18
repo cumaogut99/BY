@@ -1,0 +1,29 @@
+[project]
+name = "vibrodiag"
+version = "1.0.0"
+description = "Dişli kutusu titreşim analizi ve kural tabanlı arıza teşhis sistemi"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "scipy>=1.10"]
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.5", "pyqtgraph>=0.13"]
+dev = ["pytest>=7.0", "ruff>=0.5"]
+
+[project.scripts]
+vibrodiag = "vibrodiag.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error::RuntimeWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["F", "E9", "W"]
+
+[tool.ruff.lint.per-file-ignores]
+# paket __init__ dosyaları bilinçli olarak yeniden dışa aktarım yapar
+"vibrodiag/__init__.py" = ["F401"]
+"vibrodiag/*/__init__.py" = ["F401"]
