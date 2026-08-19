@@ -321,7 +321,63 @@ uzaklaştırılabilir. Blok kaydırıcısı ile geçmiş bloklar incelenebilir
 
 ---
 
-## 8. Proje yapısı
+## 8. Sorun giderme ve kayıt (log)
+
+Uygulama her açılışta bir kayıt dosyası tutar ve yolunu başlangıçta yazar:
+
+| Platform | Konum |
+|---|---|
+| Windows | `%LOCALAPPDATA%\vibrodiag\vibrodiag.log` |
+| Linux / macOS | `~/.local/state/vibrodiag/vibrodiag.log` |
+
+Ayrıntılı kayıt için: `python run.py --debug`. Kayıt dizini
+`VIBRODIAG_LOG_DIR` ile değiştirilebilir.
+
+Kayda düşenler: sürüm bilgileri, yüklenen dosyalar, arayüz hataları, Qt'nin
+kendi uyarıları ve **süreç seviyesindeki çökmelerde Python çağrı yığını**
+(`faulthandler`). Uygulama beklenmedik şekilde kapanırsa bu dosya nedeni
+gösterir.
+
+### Uygulama kendiliğinden kapanıyorsa
+
+Grafik arayüzler iz bırakmadan ölebilir; bilinen iki neden ve alınan önlemler:
+
+**1. Arka plan işçisinin erken silinmesi (giderildi).**
+`moveToThread()` sahiplik oluşturmaz. İşçi nesnesine Python referansı
+tutulmazsa çöp toplayıcı onu iş parçacığı çalışırken siler; iş parçacığı
+serbest bırakılmış belleğe erişir ve süreç `SIGABRT` ile ölür
+(`QThread: Destroyed while thread is still running`). Artık tüm işçiler
+`MainWindow._jobs` içinde tutulur ve referans ancak iş parçacığı gerçekten
+bittikten sonra bırakılır. Regresyon testi: `test_worker_survives_garbage_collection`.
+
+**2. Yerel Windows dosya diyaloğuna yüklenen shell uzantıları.**
+Windows'un yerel "Dosya Aç" diyaloğu, kurulu shell uzantılarını (DLP /
+sınıflandırma araçları, antivirüs, bulut senkronizasyonu) doğrudan uygulamanın
+sürecine yükler. Bu uzantılar Qt'nin boyama döngüsüne müdahale edip
+`QBackingStore::endPaint() called with active painter` gibi hatalarla çökmeye
+yol açabilir. Konsolda uygulamanızla ilgisiz üçüncü taraf günlükleri
+(ör. `log4net: ...`) görüyorsanız tam olarak bu olmuştur.
+
+Uygulama bu yüzden Windows'ta **Qt'nin kendi dosya diyaloğunu** kullanır.
+Yerel diyalog gerekiyorsa:
+
+```cmd
+set VIBRODIAG_NATIVE_DIALOGS=1
+python run.py
+```
+
+**3. Analiz sürerken pencerenin kapatılması.**
+Kapanışta bellek eşlemesi, yalnızca tüm iş parçacıkları gerçekten durduktan
+sonra serbest bırakılır. Durmayan bir iş parçacığı varsa eşleme bilinçli
+olarak açık bırakılır (süreç zaten sonlanmaktadır) — okuma sırasında eşlemeyi
+kaldırmak erişim ihlali üretirdi.
+
+Ayrıca çizim sırasında oluşan hatalar yutulur, kayda yazılır ve durum
+çubuğunda bildirilir; analiz kesilmez.
+
+---
+
+## 9. Proje yapısı
 
 ```
 vibrodiag/
@@ -356,10 +412,10 @@ vibrodiag/
 
 ---
 
-## 9. Test
+## 10. Test
 
 ```bash
-python -m pytest tests -q                      # 86 test (Qt yoksa 80 + 1 atlanır)
+python -m pytest tests -q                      # 115 test (Qt yoksa 103 + 1 atlanır)
 python scripts/benchmark_large.py --size-gb 2  # bellek/hız kıyaslaması
 ```
 
@@ -374,7 +430,7 @@ Qt bağımlılığı yoktur, başsız (headless) sunucuda da çalışır.
 
 ---
 
-## 10. Veri formatları
+## 11. Veri formatları
 
 > **Canlı veri toplama yoktur.** Uygulama yalnızca kaydedilmiş dosyaları
 > okur; donanım/DAQ bağlantısı, seri port veya soket erişimi içermez.

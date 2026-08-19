@@ -14,10 +14,11 @@ bellek tüketimi sabit kalır.
 
 from __future__ import annotations
 
+import os
 import sys
 from collections import deque
 from pathlib import Path
-from typing import Deque, Optional
+from typing import Deque, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -25,6 +26,7 @@ from ..config import AppConfig
 from ..io.sources import SignalSource
 from ..io.tacho import RpmProfile, constant_rpm_profile, load_rpm_csv
 from ..pipeline import BlockResult, DiagnosticPipeline
+from .diagnostics import installed_log_path, log
 from .panels import DiagnosisTextBox, HealthPanel, IndicatorTable, KinematicsPanel
 from .plots import EnvelopePlot, KurtogramPlot, OrderSpectrumPlot, TimeWaveformPlot, TrendPlot
 from .workers import AnalysisWorker, LoaderWorker
@@ -65,6 +67,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.results: Deque[BlockResult] = deque(maxlen=self.MAX_CACHED_RESULTS)
         self._thread: Optional[QtCore.QThread] = None
         self._worker: Optional[QtCore.QObject] = None
+        # Çalışan iş parçacıkları ve işçileri: PYTHON REFERANSI BURADA TUTULUR.
+        # moveToThread() sahiplik oluşturmaz; referans tutulmazsa çöp toplayıcı
+        # işçiyi thread çalışırken silebilir -> serbest bırakılmış belleğe
+        # erişim -> uygulama iz bırakmadan kapanır.
+        self._jobs: List[Tuple[QtCore.QThread, QtCore.QObject]] = []
         self._trend_keys = ("fm4", "fm0", "slf", "na4_star")
 
         self.setWindowTitle("VibroDiag - Dişli Kutusu Titreşim Teşhisi")
@@ -197,12 +204,47 @@ class MainWindow(QtWidgets.QMainWindow):
         from ..diagnosis.thresholds import Thresholds
         return Thresholds()
 
+    # --------------------------------------------------- iş parçacığı yönetimi
+    def _start_job(self, worker: QtCore.QObject) -> QtCore.QThread:
+        """İşçiyi kendi iş parçacığında başlatır ve yaşam süresini garantiler."""
+        thread = QtCore.QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(thread.quit)
+        job = (thread, worker)
+        self._jobs.append(job)
+
+        def _cleanup() -> None:
+            # referanslar ancak iş parçacığı GERÇEKTEN bittikten sonra bırakılır
+            if job in self._jobs:
+                self._jobs.remove(job)
+
+        thread.finished.connect(_cleanup)
+        thread.start()
+        return thread
+
+    def _file_dialog_options(self) -> "QtWidgets.QFileDialog.Option":
+        """Dosya diyaloğu seçenekleri.
+
+        Windows'ta YEREL diyalog, kurulu shell uzantılarını (DLP/sınıflandırma
+        araçları, antivirüs, bulut senkronizasyonu) doğrudan bu sürece yükler.
+        Bu uzantılar Qt'nin boyama döngüsüne müdahale edip uygulamayı iz
+        bırakmadan kapatabilir. Qt'nin kendi diyaloğu bu riski tamamen ortadan
+        kaldırır. Yerel diyalog gerekiyorsa VIBRODIAG_NATIVE_DIALOGS=1 ile
+        geri açılabilir.
+        """
+        opts = QtWidgets.QFileDialog.Option(0)
+        if os.name == "nt" and os.environ.get("VIBRODIAG_NATIVE_DIALOGS") != "1":
+            opts |= QtWidgets.QFileDialog.Option.DontUseNativeDialog
+        return opts
+
     # ------------------------------------------------------- veri yükleme
     @QtCore.Slot()
     def on_load_data(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "İvmeölçer verisi seç", "",
             "Titreşim verisi (*.f32 *.bin *.raw *.npy *.csv *.txt);;Tüm dosyalar (*)",
+            options=self._file_dialog_options(),
         )
         if not path:
             return
@@ -225,23 +267,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
 
+        log.info("Veri yükleniyor: %s (usecols=%s, fs=%s)", path, usecols, sample_rate)
         worker = LoaderWorker(path, self.config, usecols=usecols,
                               sample_rate=sample_rate)
-        thread = QtCore.QThread(self)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.progress.connect(
-            lambda p, m: (self.progress.setValue(int(p * 100)),
-                          self.statusBar().showMessage(m))
-        )
+        worker.progress.connect(self._on_load_progress)
         worker.loaded.connect(self.on_data_loaded)
         worker.failed.connect(self.on_error)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(lambda: self.progress.setVisible(False))
-        self._loader_thread = thread
-        thread.start()
+        worker.finished.connect(lambda: self.progress.setVisible(False))
+        self._start_job(worker)
+
+    @QtCore.Slot(float, str)
+    def _on_load_progress(self, fraction: float, message: str) -> None:
+        self.progress.setValue(int(fraction * 100))
+        self.statusBar().showMessage(message)
 
     @QtCore.Slot(object)
     def on_data_loaded(self, source: SignalSource) -> None:
@@ -260,7 +298,8 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.Slot()
     def on_load_rpm(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Devir (RPM) dosyası seç", "", "CSV (*.csv *.txt);;Tüm dosyalar (*)"
+            self, "Devir (RPM) dosyası seç", "", "CSV (*.csv *.txt);;Tüm dosyalar (*)",
+            options=self._file_dialog_options(),
         )
         if not path:
             return
@@ -315,17 +354,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.setRange(0, self.pipeline.n_blocks)
 
         worker = AnalysisWorker(self.pipeline)
-        thread = QtCore.QThread(self)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
         worker.result.connect(self.on_result)
         worker.progress.connect(lambda i, n: self.progress.setValue(i))
         worker.failed.connect(self.on_error)
-        worker.finished.connect(thread.quit)
         worker.finished.connect(self.on_analysis_finished)
-        thread.finished.connect(thread.deleteLater)
-        self._thread, self._worker = thread, worker
-        thread.start()
+        self._worker = worker
+        self._thread = self._start_job(worker)
         self._update_actions(running=True)
         self.statusBar().showMessage(
             f"Analiz başladı: {self.pipeline.n_blocks} blok, "
@@ -394,6 +428,23 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------ gösterim
     def _show_result(self, res: BlockResult) -> None:
+        """Sonucu panellere basar.
+
+        Buradaki her çağrı Qt'nin boyama döngüsünü tetikler. PySide6, C++
+        tarafından çağrılan Python kodunda yakalanmayan bir istisna olursa
+        süreci sonlandırır; bu yüzden gösterim hataları yutulur, log'a yazılır
+        ve kullanıcıya durum çubuğundan bildirilir - uygulama ayakta kalır.
+        """
+        try:
+            self._show_result_unsafe(res)
+        except Exception:                                   # noqa: BLE001
+            log.exception("Blok %s gösterilemedi", res.index)
+            self.statusBar().showMessage(
+                f"Blok {res.index} çizilemedi (ayrıntı log dosyasında). "
+                f"Analiz sürüyor."
+            )
+
+    def _show_result_unsafe(self, res: BlockResult) -> None:
         ch = self.cmb_channel.currentText() or res.primary_channel
 
         # 1) dalga formu
@@ -470,7 +521,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.on_error("Dışa aktarılacak sonuç yok.")
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Trend CSV kaydet", "trend.csv", "CSV (*.csv)"
+            self, "Trend CSV kaydet", "trend.csv", "CSV (*.csv)",
+            options=self._file_dialog_options(),
         )
         if not path:
             return
@@ -486,8 +538,13 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------- yardımcı
     @QtCore.Slot(str)
     def on_error(self, message: str) -> None:
+        log.error("Arayüz hatası: %s", message)
         self.statusBar().showMessage(f"HATA: {message}")
-        QtWidgets.QMessageBox.warning(self, "Hata", message)
+        detail = ""
+        path = installed_log_path()
+        if path is not None:
+            detail = f"\n\nAyrıntılı kayıt: {path}"
+        QtWidgets.QMessageBox.warning(self, "Hata", f"{message}{detail}")
 
     def _update_actions(self, running: bool = False) -> None:
         has_data = self.source is not None
@@ -500,12 +557,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_export.setEnabled(bool(self.results) and not running)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        if self._worker is not None:
-            self._worker.stop()
-        if self._thread is not None:
-            self._thread.quit()
-            self._thread.wait(3000)
-        if self.source is not None:
+        """Kapanışta çalışan iş parçacıklarını düzgünce durdurur.
+
+        Kaynak (memmap) YALNIZCA tüm iş parçacıkları gerçekten bittikten sonra
+        kapatılır: analiz sürerken eşleme kaldırılırsa okuma serbest bırakılmış
+        belleğe düşer ve uygulama erişim ihlaliyle çöker.
+        """
+        log.info("Kapatma isteği: %d aktif iş", len(self._jobs))
+        for _thread, worker in list(self._jobs):
+            stop = getattr(worker, "stop", None)
+            if callable(stop):
+                stop()
+        all_stopped = True
+        for thread, _worker in list(self._jobs):
+            thread.quit()
+            if not thread.wait(5000):
+                all_stopped = False
+                log.warning("İş parçacığı süresinde durmadı; kaynak açık bırakılıyor")
+        if self.source is not None and all_stopped:
             self.source.close()
         super().closeEvent(event)
 
@@ -515,11 +584,20 @@ def run_app(
     rpm: Optional[str] = None,
     constant_rpm: Optional[float] = None,
     config: Optional[AppConfig] = None,
+    debug: bool = False,
 ) -> int:
     """Uygulamayı başlatır. Dosyalar verilmişse otomatik yükler."""
+    from .diagnostics import install as install_diagnostics
+
+    log_path = install_diagnostics(debug=debug)
+    print(f"VibroDiag kayıt dosyası: {log_path}")
+
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     app.setApplicationName("VibroDiag")
     win = MainWindow(config)
+    win.statusBar().showMessage(
+        f"Hazır. Veri ve devir dosyası yükleyin.  |  Kayıt: {log_path}"
+    )
 
     cfg = win.config
     if data:
@@ -534,9 +612,17 @@ def run_app(
         win.on_data_loaded(src)
     if rpm:
         win.profile = load_rpm_csv(rpm)
+        log.info("Devir dosyası yüklendi: %s", rpm)
     elif constant_rpm and win.source is not None:
         win.profile = constant_rpm_profile(constant_rpm, win.source.duration)
+        log.info("Sabit devir: %s d/dk", constant_rpm)
     win._update_actions()
 
     win.show()
-    return int(app.exec())
+    try:
+        code = int(app.exec())
+    except Exception:                                       # noqa: BLE001
+        log.exception("Uygulama beklenmedik şekilde sonlandı")
+        raise
+    log.info("Uygulama kapandı (çıkış kodu %s)", code)
+    return code

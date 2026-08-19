@@ -151,7 +151,8 @@ def cmd_gui(args: argparse.Namespace) -> int:
         print(f"GUI başlatılamadı: {exc}\n"
               f"PySide6 ve pyqtgraph kurulu olmalı:  pip install PySide6 pyqtgraph")
         return 2
-    return run_app(data=args.data, rpm=args.rpm, constant_rpm=args.constant_rpm)
+    return run_app(data=args.data, rpm=args.rpm, constant_rpm=args.constant_rpm,
+                   debug=getattr(args, "debug", False))
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -209,6 +210,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--data", default=None)
     g.add_argument("--rpm", default=None)
     g.add_argument("--constant-rpm", type=float, default=None)
+    g.add_argument("--debug", action="store_true",
+                   help="ayrıntılı kayıt tut")
     g.set_defaults(func=cmd_gui)
 
     i = sub.add_parser("info", help="Kinematik frekansları göster")
