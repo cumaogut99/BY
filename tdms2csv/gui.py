@@ -297,16 +297,18 @@ class ConverterWindow(QtWidgets.QMainWindow):
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(thread.quit)
-        job = (thread, worker)
-        self._jobs.append(job)
-
-        def _cleanup() -> None:
-            if job in self._jobs:
-                self._jobs.remove(job)
-
-        thread.finished.connect(_cleanup)
+        self._jobs.append((thread, worker))
+        # closure/lambda DEĞİL: PySide6'da QObject olmayan bir çağrılabilire
+        # bağlanan sinyal doğrudan bağlanır ve slot işçi iş parçacığında
+        # çalışır; arayüz nesnelerine oradan dokunmak süreci düşürür.
+        thread.finished.connect(self._on_job_finished)
         thread.start()
         return thread
+
+    @QtCore.Slot()
+    def _on_job_finished(self) -> None:
+        thread = self.sender()
+        self._jobs = [(t, w) for (t, w) in self._jobs if t is not thread]
 
     # --------------------------------------------------------- dosya ekleme
     @QtCore.Slot()

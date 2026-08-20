@@ -127,50 +127,66 @@ class OrderSpectrumPlot(_BasePlot):
 
     def _draw_markers(self, markers: Sequence[FrequencyMarker],
                       max_order: float, y_max: float) -> None:
-        for item in self._lines:
-            self.removeItem(item)
-        for item in self._labels:
-            self.removeItem(item)
-        self._lines.clear()
-        self._labels.clear()
+        """İşaretçileri HAVUZDAN yeniden kullanarak çizer.
 
-        # Etiketlenecekler: kavrama harmonikleri + yalnızca 1x şaft bileşenleri.
-        # (şaft order'ları birbirine çok yakın olduğu için tüm harmonikleri
-        #  etiketlemek okunamaz bir yığılma üretiyor)
+        Önceki sürüm her blokta onlarca InfiniteLine/TextItem nesnesini
+        sahneden silip yeniden yaratıyordu. Analiz arka planda sürerken bu
+        nesne dolaşımı, pyqtgraph'ın ertelenmiş çizim hazırlığıyla
+        (`GraphicsScene.prepareForPaint`) çakışıp süreci düşürebiliyordu;
+        ayrıca çizim maliyetinin büyük kısmı buradan geliyordu. Nesneler artık
+        bir kez oluşturulur, sonraki bloklarda yalnızca konum/renk/görünürlük
+        güncellenir.
+        """
         labelled = [m for m in markers
                     if m.kind == "mesh" or (m.kind == "shaft" and not m.key[0].isdigit())]
         labelled.sort(key=lambda m: m.order)
-        seen_order: List[float] = []
         min_gap = max_order * 0.03            # çakışan etiketleri birleştir
 
-        for m in markers:
-            if m.order > max_order or m.order <= 0:
-                continue
-            if m.kind == "sideband" and not self._show_sidebands:
-                continue
+        visible = [m for m in markers
+                   if 0 < m.order <= max_order
+                   and (self._show_sidebands or m.kind != "sideband")]
+
+        for i, m in enumerate(visible):
             color = MARKER_COLORS.get(m.kind, "#888888")
             width = 1 if m.kind == "sideband" else 2
             style = QtCore.Qt.DotLine if m.kind == "sideband" else QtCore.Qt.DashLine
-            line = pg.InfiniteLine(
-                pos=m.order, angle=90,
-                pen=pg.mkPen(color, width=width, style=style),
-            )
-            self.addItem(line, ignoreBounds=True)
-            self._lines.append(line)
+            line = self._line(i)
+            line.setPen(pg.mkPen(color, width=width, style=style))
+            line.setPos(m.order)
+            line.setVisible(True)
+        for line in self._lines[len(visible):]:
+            line.setVisible(False)
 
+        seen_order: List[float] = []
+        used = 0
         for m in labelled:
             if m.order > max_order:
                 continue
             if any(abs(m.order - o) < min_gap for o in seen_order):
                 continue          # yakın etiketlerden yalnızca ilki yazılır
             seen_order.append(m.order)
-            color = MARKER_COLORS.get(m.kind, "#888888")
-            # ardışık etiketler dikeyde kaydırılır -> üst üste binmez
             level = len(seen_order) % 3
-            txt = pg.TextItem(m.key, color=color, anchor=(0, 1))
+            txt = self._label(used)
+            txt.setText(m.key, color=MARKER_COLORS.get(m.kind, "#888888"))
             txt.setPos(m.order, y_max * (1.0 - 0.09 * level))
-            self.addItem(txt, ignoreBounds=True)
-            self._labels.append(txt)
+            txt.setVisible(True)
+            used += 1
+        for txt in self._labels[used:]:
+            txt.setVisible(False)
+
+    def _line(self, index: int) -> pg.InfiniteLine:
+        while len(self._lines) <= index:
+            item = pg.InfiniteLine(pos=0.0, angle=90)
+            self.addItem(item, ignoreBounds=True)
+            self._lines.append(item)
+        return self._lines[index]
+
+    def _label(self, index: int) -> pg.TextItem:
+        while len(self._labels) <= index:
+            item = pg.TextItem("", anchor=(0, 1))
+            self.addItem(item, ignoreBounds=True)
+            self._labels.append(item)
+        return self._labels[index]
 
 
 class KurtogramPlot(pg.GraphicsLayoutWidget):
@@ -258,14 +274,27 @@ class EnvelopePlot(_BasePlot):
         self._log = bool(enabled)
         self.setLogMode(x=False, y=self._log)
 
+    def _line(self, index: int) -> pg.InfiniteLine:
+        while len(self._lines) <= index:
+            item = pg.InfiniteLine(pos=0.0, angle=90)
+            self.addItem(item, ignoreBounds=True)
+            self._lines.append(item)
+        return self._lines[index]
+
+    def _label(self, index: int) -> pg.TextItem:
+        while len(self._labels) <= index:
+            item = pg.TextItem("", anchor=(0, 1))
+            self.addItem(item, ignoreBounds=True)
+            self._labels.append(item)
+        return self._labels[index]
+
     def update_data(self, env, shaft_orders: Dict[str, Tuple[float, str]],
                     harmonics: int = 4) -> None:
+        # işaretçiler havuzdan yeniden kullanılır (bkz. OrderSpectrumPlot)
         for item in self._lines:
-            self.removeItem(item)
+            item.setVisible(False)
         for item in self._labels:
-            self.removeItem(item)
-        self._lines.clear()
-        self._labels.clear()
+            item.setVisible(False)
 
         if env is None or env.amplitude.size == 0:
             self.curve.setData([], [])
@@ -279,23 +308,24 @@ class EnvelopePlot(_BasePlot):
         x_max = float(env.freqs[-1])
 
         palette = ["#4aa3ff", "#5dd6a0", "#ffd166"]
+        n_line = n_label = 0
         for i, (key, (order, name)) in enumerate(shaft_orders.items()):
             color = palette[i % len(palette)]
             for h in range(1, harmonics + 1):
                 o = order * h
                 if o > x_max:
                     break
-                line = pg.InfiniteLine(
-                    pos=o, angle=90,
-                    pen=pg.mkPen(color, width=2 if h == 1 else 1,
-                                 style=QtCore.Qt.DashLine),
-                )
-                self.addItem(line, ignoreBounds=True)
-                self._lines.append(line)
-            txt = pg.TextItem(f"f_rot {name}", color=color, anchor=(0, 1))
+                line = self._line(n_line)
+                n_line += 1
+                line.setPen(pg.mkPen(color, width=2 if h == 1 else 1,
+                                     style=QtCore.Qt.DashLine))
+                line.setPos(o)
+                line.setVisible(True)
+            txt = self._label(n_label)
+            n_label += 1
+            txt.setText(f"f_rot {name}", color=color)
             txt.setPos(order, y_max * (1.0 - 0.10 * i))
-            self.addItem(txt, ignoreBounds=True)
-            self._labels.append(txt)
+            txt.setVisible(True)
 
         self.band_text.setText(
             f"Demodülasyon bandı: {env.band[0]:.0f} - {env.band[1]:.0f} Hz"

@@ -316,8 +316,27 @@ raporlanıyor.*
 
 Order spektrumu açısal Nyquist'in %80'ine kadar hesaplanır; varsayılan görünüm
 kavrama bölgesine odaklanır, fare tekerleğiyle rezonans bölgesine kadar
-uzaklaştırılabilir. Blok kaydırıcısı ile geçmiş bloklar incelenebilir
-("Canlı takip" kapatılarak).
+uzaklaştırılabilir.
+
+### Analiz akışı: duraklat / devam et / dondur
+
+Analiz **canlı veri toplama değildir** — kayıt bloklara bölünür ve bloklar
+sırayla işlenirken sonuçlar geldikçe ekrana yansır. Ekranda değerlerin akması
+işlemin ilerlemesidir, benzetim değildir.
+
+* **Duraklat** — işlenen blok tamamlanınca durur. Düğme *"Devam Et (blok N/M)"*
+  hâline gelir ve analiz **kaldığı yerden** sürer; trend ve NA4\* temel
+  çizgileri korunur. Baştan başlamak için *Baştan Başlat* kullanılır (bu,
+  temel çizgileri de sıfırlar).
+* **Canlı takip** — kapatıldığında ekran o anki blokta **dondurulur**, analiz
+  arka planda sürmeye devam eder. Blok etiketi sarıya döner ve
+  `DONDURULDU ▸ Blok 12/37 | t = 18.36 – 19.82 s | 1315 d/dk` biçiminde
+  **hangi ana ait olduğunu** yazar. Kaydırıcıyla geçmiş bloklara bakmak canlı
+  takibi kendiliğinden kapatır.
+* **Ekran tazeleme kısıtlaması** — sonuçların *hepsi* biriktirilir, ancak ekran
+  saniyede en çok 5 kez tazelenir. Ölçüm: çizim blok başına ~155 ms, analiz
+  ~139 ms sürüyordu; her bloğu çizmek toplam süreyi neredeyse ikiye
+  katlıyordu. Son blok her hâlükârda çizilir.
 
 ---
 
@@ -366,7 +385,25 @@ set VIBRODIAG_NATIVE_DIALOGS=1
 python run.py
 ```
 
-**3. Analiz sürerken pencerenin kapatılması.**
+**3. Arayüz nesnelerine işçi iş parçacığından dokunulması (giderildi).**
+PySide6'da bir sinyal **QObject olmayan** bir çağrılabilire (lambda, closure,
+düz fonksiyon) bağlanırsa alıcının iş parçacığı bilinemediği için bağlantı
+**doğrudan** kurulur: slot, sinyali yayan **işçi iş parçacığında** çalışır.
+`Qt.QueuedConnection` verilse bile bu değişmez. Böyle bir slot arayüz
+nesnelerine dokunuyorsa (ilerleme çubuğu, eksen etiketi, renk skalası) süreç
+rastgele çöker.
+
+Kodda `worker.progress.connect(lambda i, n: self.progress.setValue(i))`
+biçiminde iki bağlantı vardı. Ölçüm: bu hâliyle stres testi 4 koşunun 2'sinde
+segfault veriyordu; bağlantılar gerçek `@Slot` metotlarına çevrildikten sonra
+5 koşunun 5'i temiz geçti. Çökme izi her seferinde `paintEvent` içinde
+(`ColorBarItem.setLevels → AxisItem.setRange → LabelItem.setText`) beliriyordu.
+
+Kural olarak sabitlendi: `test_worker_signals_never_connect_to_lambdas`
+kaynak dosyaları tarar, `test_plain_function_connection_is_direct_and_must_be_avoided`
+ise PySide6'nın bu davranışını doğrudan ölçer.
+
+**4. Analiz sürerken pencerenin kapatılması.**
 Kapanışta bellek eşlemesi, yalnızca tüm iş parçacıkları gerçekten durduktan
 sonra serbest bırakılır. Durmayan bir iş parçacığı varsa eşleme bilinçli
 olarak açık bırakılır (süreç zaten sonlanmaktadır) — okuma sırasında eşlemeyi
@@ -415,7 +452,7 @@ vibrodiag/
 ## 10. Test
 
 ```bash
-python -m pytest tests -q                      # 149 test (Qt yoksa 131 + 7 atlanır)
+python -m pytest tests -q                      # 157 test (Qt yoksa 131 geçer, 7 atlanır)
 python scripts/benchmark_large.py --size-gb 2  # bellek/hız kıyaslaması
 ```
 

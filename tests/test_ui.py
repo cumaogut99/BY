@@ -107,6 +107,7 @@ def test_main_window_shows_result(qapp, analysed):
     win.source, win.profile, win.pipeline = pipe.source, pipe.profile, pipe
     win.cmb_channel.addItems(list(pipe.source.channel_names))
     win.slider.setRange(0, pipe.n_blocks - 1)
+    win._draw_interval_ms = 0.0        # bu test içeriği ölçüyor, kısıtlamayı değil
     for res in results:
         win.on_result(res)
     win.show()
@@ -115,7 +116,7 @@ def test_main_window_shows_result(qapp, analysed):
     assert win.table.rowCount() == 3
     assert "ALARM" in win.health.status.text()
     assert win.plot_order.curve.xData.size > 0
-    assert win.lbl_block.text().startswith("Blok")
+    assert "Blok" in win.lbl_block.text()
 
     # kanal ve dalga formu değiştirme çökmemeli
     win.cmb_wave.setCurrentIndex(1)
@@ -275,3 +276,250 @@ def test_close_releases_source_when_idle(qapp, analysed):
     win.source.close = lambda: closed.append(True)      # type: ignore[assignment]
     win.close()
     assert closed == [True]
+
+
+# ------------------------- iş parçacığı güvenliği (çökme regresyonu)
+def test_worker_signals_never_connect_to_lambdas():
+    """İşçi sinyalleri lambda/closure'a bağlanmamalı.
+
+    PySide6'da bir sinyal QObject OLMAYAN bir çağrılabilire bağlanırsa alıcının
+    iş parçacığı bilinmediği için bağlantı DOĞRUDAN kurulur: slot işçi iş
+    parçacığında çalışır. Slot arayüz nesnelerine dokunuyorsa (ilerleme çubuğu,
+    eksen, renk skalası...) süreç rastgele çöker. Ölçülen: bu hata varken
+    stres testi 4 koşunun 2'sinde segfault veriyordu, düzeltmeden sonra 5/5
+    temiz geçti.
+    """
+    import re
+    from pathlib import Path
+    for name in ("vibrodiag/ui/main_window.py", "tdms2csv/gui.py"):
+        path = Path(__file__).resolve().parents[1] / name
+        source = path.read_text(encoding="utf-8")
+        bad = re.findall(r"\b(?:worker|thread)\.\w+\.connect\(\s*(?:lambda|_)", source)
+        assert not bad, f"{name}: iş parçacığı sinyali lambda'ya bağlanmış: {bad}"
+
+
+class _ThreadProbe(QtCore.QObject):
+    """Sinyalin hangi iş parçacığında teslim edildiğini kaydeden QObject."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.threads: list = []
+
+    @QtCore.Slot(object)
+    @QtCore.Slot(int, int)
+    def record(self, *_args) -> None:
+        self.threads.append(QtCore.QThread.currentThread())
+
+
+def test_analysis_signals_arrive_on_the_gui_thread(qapp, sim_factory):
+    """İşçi sinyalleri ANA iş parçacığında teslim edilmeli.
+
+    Uygulamanın kullandığı bağlantı biçimi (QObject metodu) korunur; ölçüm
+    ayrı bir QObject sonda ile yapılır. Sinyali düz bir fonksiyona bağlamak
+    ölçmek istediğimiz hatayı testin kendisinde üretirdi: alıcı QObject
+    değilse bağlantı doğrudan kurulur ve slot işçi iş parçacığında çalışır -
+    Qt::QueuedConnection verilse bile.
+    """
+    from vibrodiag.config import AppConfig
+    from vibrodiag.pipeline import DiagnosticPipeline
+    from vibrodiag.ui.workers import AnalysisWorker
+
+    gui_thread = QtCore.QThread.currentThread()
+    source, profile = sim_factory("threadsafe", (), 16.0)
+    win = MainWindow()
+    win.source, win.profile = source, profile
+    win.cmb_channel.addItems(list(source.channel_names))
+    win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
+    win.slider.setRange(0, win.pipeline.n_blocks - 1)
+
+    probe_result, probe_progress = _ThreadProbe(), _ThreadProbe()
+    worker = AnalysisWorker(win.pipeline, max_blocks=4)
+    worker.result.connect(win.on_result)                  # uygulamadaki biçim
+    worker.progress.connect(win._on_analysis_progress)    # uygulamadaki biçim
+    worker.result.connect(probe_result.record)
+    worker.progress.connect(probe_progress.record)
+    win._start_job(worker)
+
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while win._jobs and timer.elapsed() < 60_000:
+        qapp.processEvents()
+
+    assert probe_result.threads, "hiç sonuç sinyali gelmedi"
+    assert all(t is gui_thread for t in probe_result.threads), \
+        "sonuç sinyali işçi iş parçacığında teslim edildi"
+    assert all(t is gui_thread for t in probe_progress.threads), \
+        "ilerleme sinyali işçi iş parçacığında teslim edildi"
+    assert len(win.results) == 4
+    win.close()
+
+
+def test_plain_function_connection_is_direct_and_must_be_avoided(qapp):
+    """Neden lambda kullanmıyoruz: düz çağrılabilir DOĞRUDAN bağlanır.
+
+    Bu davranış PySide6'nın kuralıdır ve uygulamanın kaçınması gereken
+    hatanın kökenidir; burada belgelenir ki ileride yanlışlıkla geri gelmesin.
+    """
+    class Emitter(QtCore.QObject):
+        sig = QtCore.Signal(object)
+        done = QtCore.Signal()
+
+        def run(self):
+            self.sig.emit(1)
+            self.done.emit()
+
+    gui_thread = QtCore.QThread.currentThread()
+    obj_probe = _ThreadProbe()
+    plain_threads: list = []
+
+    emitter = Emitter()
+    thread = QtCore.QThread()
+    emitter.moveToThread(thread)
+    thread.started.connect(emitter.run)
+    emitter.sig.connect(obj_probe.record)                       # güvenli
+    emitter.sig.connect(lambda _v: plain_threads.append(        # güvensiz
+        QtCore.QThread.currentThread()))
+    finished: list = []
+    emitter.done.connect(obj_probe.record)
+    thread.finished.connect(lambda: finished.append(True))
+    thread.start()
+
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while not plain_threads and timer.elapsed() < 10_000:
+        qapp.processEvents()
+    thread.quit()
+    thread.wait(5000)
+    while not obj_probe.threads and timer.elapsed() < 10_000:
+        qapp.processEvents()
+
+    assert all(t is gui_thread for t in obj_probe.threads), \
+        "QObject metodu kuyruklanmalıydı"
+    assert plain_threads and plain_threads[0] is not gui_thread, \
+        "lambda beklenenin aksine kuyruklandı - kural değişmiş olabilir"
+
+
+# --------------------------------------------- duraklat / devam et
+def test_pause_and_resume_covers_every_block(qapp, sim_factory):
+    """Duraklat -> Devam Et: bloklar tekrarlanmadan ve atlanmadan tamamlanmalı."""
+    from PySide6 import QtCore
+    source, profile = sim_factory("resume", (), 30.0)
+    win = MainWindow()
+    win.source, win.profile = source, profile
+    win.cmb_channel.addItems(list(source.channel_names))
+
+    win.on_run()
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while len(win.results) < 3 and timer.elapsed() < 60_000:
+        qapp.processEvents()
+    win.on_stop()
+    while win._worker is not None and timer.elapsed() < 90_000:
+        qapp.processEvents()
+
+    paused_count = len(win.results)
+    total = win.pipeline.n_blocks
+    assert 0 < paused_count < total, "duraklatma çalışmadı"
+    assert win._paused_at == win.results[-1].index + 1
+    assert "Devam Et" in win.btn_run.text()
+    assert not win.btn_restart.isHidden()
+
+    win.on_run()                                    # devam
+    timer.restart()
+    while win._worker is not None and timer.elapsed() < 180_000:
+        qapp.processEvents()
+
+    indices = [r.index for r in win.results]
+    assert indices == sorted(indices), "bloklar sırasız"
+    assert len(indices) == len(set(indices)), "blok tekrarlandı"
+    assert set(indices) == set(range(total)), "blok atlandı"
+    assert win._paused_at is None
+    assert win.btn_run.text() == "Analizi Başlat"
+    win.close()
+
+
+def test_new_data_clears_pause_state(qapp, sim_factory, tmp_path):
+    from vibrodiag.io.ingest import array_to_binary
+    import numpy as np
+    source, profile = sim_factory("clearpause", (), 16.0)
+    win = MainWindow()
+    win.source, win.profile = source, profile
+    win._paused_at = 5
+    win.pipeline = object()                          # sahte
+    array_to_binary(np.zeros((1000, 3), np.float32), tmp_path / "n.f32",
+                    10_000.0, ("X", "Y", "Z"))
+    from vibrodiag.io.sources import open_source
+    win.on_data_loaded(open_source(tmp_path / "n.f32"))
+    assert win._paused_at is None and win.pipeline is None
+    win.close()
+
+
+# --------------------------------------------- ekran tazeleme kısıtlaması
+def test_display_is_throttled_but_no_result_is_lost(qapp, sim_factory):
+    """Her blok çizilmez ama her blok BİRİKTİRİLİR."""
+    from PySide6 import QtCore
+    source, profile = sim_factory("throttle", (), 30.0)
+    win = MainWindow()
+    win.source, win.profile = source, profile
+    win._draw_interval_ms = 10_000.0                 # çizimi fiilen kapat
+
+    drawn = []
+    original = win._show_result
+    win._show_result = lambda res: (drawn.append(res.index), original(res))
+
+    win.on_run()
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while win._worker is not None and timer.elapsed() < 180_000:
+        qapp.processEvents()
+
+    total = win.pipeline.n_blocks
+    assert len(win.results) == total, "sonuç kaybı var"
+    assert len(drawn) < total, "kısıtlama çalışmadı"
+    # son blok her hâlükârda çizilmeli
+    assert drawn[-1] == total - 1
+    win.close()
+
+
+def test_frozen_label_states(qapp, sim_factory):
+    """Canlı takip kapalıyken etiket hangi bloğun görüldüğünü söylemeli."""
+    source, profile = sim_factory("frozen", (), 16.0)
+    from vibrodiag.config import AppConfig
+    from vibrodiag.pipeline import DiagnosticPipeline
+    win = MainWindow()
+    win.source, win.profile = source, profile
+    win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
+    res = win.pipeline.analyze(2)
+    win.results.append(res)
+    win._show_result(res)
+
+    text = win.lbl_block.text()
+    assert "Blok 3/" in text                          # 1 tabanlı gösterim
+    assert f"{res.block.t0:.2f}" in text and f"{res.block.t1:.2f}" in text
+    assert "DONDURULDU" not in text                   # analiz çalışmıyor
+
+    win._worker = object()                            # analiz sürüyormuş gibi
+    win.chk_follow.setChecked(False)
+    win._update_block_label(res)
+    assert "DONDURULDU" in win.lbl_block.text()
+    win._worker = None
+    win.close()
+
+
+def test_slider_navigation_turns_off_live_follow(qapp, sim_factory):
+    from vibrodiag.config import AppConfig
+    from vibrodiag.pipeline import DiagnosticPipeline
+    source, profile = sim_factory("slider", (), 16.0)
+    win = MainWindow()
+    win.source, win.profile = source, profile
+    win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
+    for i in range(3):
+        win.results.append(win.pipeline.analyze(i))
+    win.slider.setRange(0, win.pipeline.n_blocks - 1)
+    win.chk_follow.setChecked(True)
+
+    win.slider.setValue(1)
+    qapp.processEvents()
+    assert not win.chk_follow.isChecked(), "gezinme canlı takibi kapatmadı"
+    assert "Blok 2/" in win.lbl_block.text()
+    win.close()
