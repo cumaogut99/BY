@@ -415,7 +415,7 @@ vibrodiag/
 ## 10. Test
 
 ```bash
-python -m pytest tests -q                      # 115 test (Qt yoksa 103 + 1 atlanır)
+python -m pytest tests -q                      # 149 test (Qt yoksa 131 + 7 atlanır)
 python scripts/benchmark_large.py --size-gb 2  # bellek/hız kıyaslaması
 ```
 
@@ -430,7 +430,22 @@ Qt bağımlılığı yoktur, başsız (headless) sunucuda da çalışır.
 
 ---
 
-## 11. Veri formatları
+## 11. Yardımcı araç: tdms2csv
+
+Depoda, TDMS (NI LabVIEW / DEWESoft) dosyalarını CSV'ye çeviren **bağımsız**
+bir araç da bulunur. Kendi arayüzü ve komut satırı vardır, bu uygulamaya
+bağlı değildir:
+
+```bash
+python tdms2csv.py                             # grafik arayüz
+python tdms2csv.py --cli kayit.tdms -o cikti/  # komut satırı
+```
+
+Ayrıntılar: [`tdms2csv/README.md`](tdms2csv/README.md)
+
+---
+
+## 12. Veri formatları
 
 > **Canlı veri toplama yoktur.** Uygulama yalnızca kaydedilmiş dosyaları
 > okur; donanım/DAQ bağlantısı, seri port veya soket erişimi içermez.
