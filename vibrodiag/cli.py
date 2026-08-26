@@ -95,11 +95,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         from dataclasses import replace
         cfg.analysis = replace(cfg.analysis, revs_per_block=args.revs_per_block)
     source, profile = _open_inputs(args, cfg)
-    pipe = DiagnosticPipeline(source, profile, cfg, max_blocks=args.max_blocks)
+    pipe = DiagnosticPipeline(source, profile, cfg, max_blocks=args.max_blocks,
+                              t_start=args.t_start or 0.0, t_end=args.t_end)
 
+    span = ""
+    if args.t_start or args.t_end is not None:
+        span = (f"  [aralık {args.t_start or 0.0:.2f} - "
+                f"{args.t_end if args.t_end is not None else source.duration:.2f} s]")
     print(f"Kaynak   : {args.data}")
     print(f"Süre     : {source.duration:.1f} s @ {source.sample_rate:.0f} Hz "
-          f"({source.n_samples:,} örnek/kanal)")
+          f"({source.n_samples:,} örnek/kanal){span}")
     print(f"Devir    : {profile.mean_rpm:.0f} d/dk ortalama "
           f"({profile.rpm.min():.0f} - {profile.rpm.max():.0f})")
     print(f"Blok     : {pipe.n_blocks} adet x {cfg.analysis.revs_per_block} tur, "
@@ -141,6 +146,33 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             w.writeheader()
             w.writerows(rows)
         print(f"\nTrend CSV yazıldı: {args.csv} ({len(rows)} blok x {len(keys)} kolon)")
+    return 0
+
+
+def cmd_lod(args: argparse.Namespace) -> int:
+    """Ham veri için zaman ekseni piramidini (.tlod) üretir/doğrular."""
+    from .io.lod import ensure_lod
+    from .io.sources import open_source
+
+    cfg = AppConfig()
+    source = open_source(args.data, cfg.acquisition.sample_rate,
+                         cfg.acquisition.channels)
+    pyramid = ensure_lod(source, cfg.cache_dir,
+                         progress=lambda f, m: print(f"  %{f * 100:5.1f}  {m}", end="\r"))
+    print()
+    if pyramid is None:
+        print("Piramit üretilemedi (yazılabilir dizin yok); ham okuma kullanılacak.")
+        source.close()
+        return 1
+    raw = source.n_samples * source.n_channels * 4
+    size = pyramid.path.stat().st_size
+    print(f"Piramit  : {pyramid.path}")
+    print(f"Boyut    : {size / 1e6:.1f} MB  (ham verinin %{100 * size / raw:.2f}'i)")
+    print(f"Katmanlar: {len(pyramid.levels)}")
+    for i, lv in enumerate(pyramid.levels):
+        print(f"  {i}: kova başına {lv.factor:>9,} örnek  ->  {lv.n_buckets:>10,} kova")
+    pyramid.close()
+    source.close()
     return 0
 
 
@@ -202,6 +234,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="CSV kolon indeksleri (örn. 1,2,3). Verilmezse zaman/sıra "
                         "kolonu otomatik atlanır.")
     a.add_argument("--max-blocks", type=int, default=None)
+    a.add_argument("--t-start", type=float, default=None,
+                   help="analiz aralığının başlangıcı [s] (arayüzdeki taralı bölge)")
+    a.add_argument("--t-end", type=float, default=None,
+                   help="analiz aralığının sonu [s]")
     a.add_argument("--revs-per-block", type=int, default=None)
     a.add_argument("-v", "--verbose", action="store_true")
     a.set_defaults(func=cmd_analyze)
@@ -213,6 +249,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--debug", action="store_true",
                    help="ayrıntılı kayıt tut")
     g.set_defaults(func=cmd_gui)
+
+    L = sub.add_parser("lod", help="Zaman ekseni piramidini (.tlod) üret/incele")
+    L.add_argument("--data", required=True)
+    L.set_defaults(func=cmd_lod)
 
     i = sub.add_parser("info", help="Kinematik frekansları göster")
     i.add_argument("--rpm", type=float, default=1200.0)

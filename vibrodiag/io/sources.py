@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +77,30 @@ class SignalSource(ABC):
     sample_rate: float
     channel_names: Tuple[str, ...]
 
+    @property
+    def _rlock(self) -> threading.RLock:
+        """Okuma ile sayfa bırakmayı ayıran kilit.
+
+        `release_pages()` eşlemeyi kapatıp yeniden kurar; o sırada bir okuma
+        sürüyorsa serbest bırakılmış belleğe erişilir. Okumalar kısa olduğu
+        için kilit maliyeti ölçülemez düzeydedir.
+        """
+        lock = self.__dict__.get("_read_lock")
+        if lock is None:
+            lock = threading.RLock()
+            self.__dict__["_read_lock"] = lock
+        return lock
+
+    def release_pages(self) -> None:
+        """Eşlenmiş dosya sayfalarını bırakır (varsayılan: gerekmez).
+
+        Uzun bir tarama boyunca memmap'in dokunulan her sayfası sürecin adres
+        alanında kalır; sayfalar temiz olduğu için işletim sistemi baskı
+        altında geri alır, ama görev yöneticisinde dosya boyutuna yaklaşan bir
+        "kullanım" görünür. Eşlemeyi periyodik olarak yenilemek bu birikimi
+        sıfırlar ve ölçülen bellek blok sayısından bağımsız kalır.
+        """
+
     # --- temel özellikler ---------------------------------------------------
     @property
     @abstractmethod
@@ -118,15 +143,16 @@ class SignalSource(ABC):
         count = int(max(0, min(count, n - start)))
         idx = [self.channel_index(c) for c in (channels if channels is not None
                                                else range(self.n_channels))]
-        raw = self._read_raw(start, count)
         if out is None:
             out = np.empty((count, len(idx)), dtype=dtype)
         elif out.shape[0] < count or out.shape[1] != len(idx):
             raise ValueError(f"out tamponu uyumsuz: {out.shape} beklenen ({count}, {len(idx)})")
         view = out[:count]
-        for j, ci in enumerate(idx):
-            # tek adımda dönüşüm + kopya; ara dizi oluşturulmaz
-            np.copyto(view[:, j], raw[:, ci], casting="unsafe")
+        with self._rlock:
+            raw = self._read_raw(start, count)
+            for j, ci in enumerate(idx):
+                # tek adımda dönüşüm + kopya; ara dizi oluşturulmaz
+                np.copyto(view[:, j], raw[:, ci], casting="unsafe")
         return view
 
     def read_channel(
@@ -142,11 +168,12 @@ class SignalSource(ABC):
         start = int(max(0, min(start, n)))
         count = int(max(0, min(count, n - start)))
         ci = self.channel_index(channel)
-        raw = self._read_raw(start, count)
         if out is None:
             out = np.empty(count, dtype=dtype)
         view = out[:count]
-        np.copyto(view, raw[:, ci], casting="unsafe")
+        with self._rlock:
+            raw = self._read_raw(start, count)
+            np.copyto(view, raw[:, ci], casting="unsafe")
         return view
 
     def time_to_index(self, t: float) -> int:
@@ -212,30 +239,46 @@ class RawBinarySource(SignalSource):
         self.sample_rate = float(sample_rate)
         self.channel_names = tuple(channel_names)
         self.dtype = np.dtype(dtype)
+        self.offset = int(offset)
         nch = len(self.channel_names)
         item = self.dtype.itemsize
         total = self.path.stat().st_size - offset
         n = total // (item * nch)
         if n <= 0:
             raise ValueError(f"Boş veya bozuk veri dosyası: {self.path}")
-        self._mm = np.memmap(
-            self.path, dtype=self.dtype, mode="r", offset=offset, shape=(int(n), nch)
-        )
+        self._shape = (int(n), nch)
+        self._mm = self._map()
+
+    def _map(self) -> np.memmap:
+        return np.memmap(self.path, dtype=self.dtype, mode="r",
+                         offset=self.offset, shape=self._shape)
 
     @property
     def n_samples(self) -> int:
-        return int(self._mm.shape[0])
+        return int(self._shape[0])
 
     def _read_raw(self, start: int, count: int) -> np.ndarray:
         return self._mm[start:start + count]
 
-    def close(self) -> None:
+    def release_pages(self) -> None:
+        """Eşlemeyi kapatıp yeniden kurar; dokunulmuş sayfalar bırakılır."""
+        with self._rlock:
+            if self._mm is None:
+                return
+            self._unmap()
+            self._mm = self._map()
+
+    def _unmap(self) -> None:
         mm = getattr(self, "_mm", None)
         if mm is not None:
             base = getattr(mm, "_mmap", None)
             if base is not None:
                 base.close()
             self._mm = None  # type: ignore[assignment]
+
+    def close(self) -> None:
+        with self._rlock:
+            self._unmap()
 
 
 class NpySource(SignalSource):
@@ -252,18 +295,28 @@ class NpySource(SignalSource):
                 f"Dosyada {arr.shape[1]} kanal var, {len(channel_names)} isim verildi"
             )
         self._mm = arr
+        self._n = int(arr.shape[0])
         self.channel_names = tuple(channel_names)
         self.dtype = arr.dtype
 
     @property
     def n_samples(self) -> int:
-        return int(self._mm.shape[0])
+        return self._n
 
     def _read_raw(self, start: int, count: int) -> np.ndarray:
         return self._mm[start:start + count]
 
+    def release_pages(self) -> None:
+        with self._rlock:
+            if self._mm is None:
+                return
+            self._mm = None  # type: ignore[assignment]
+            arr = np.load(self.path, mmap_mode="r")
+            self._mm = arr.reshape(-1, 1) if arr.ndim == 1 else arr
+
     def close(self) -> None:
-        self._mm = None  # type: ignore[assignment]
+        with self._rlock:
+            self._mm = None  # type: ignore[assignment]
 
 
 def open_source(

@@ -188,3 +188,71 @@ def test_cache_key_depends_on_column_selection(tmp_path):
     a = cached_binary_path(csv, tmp_path, usecols=[1, 2, 3])
     b = cached_binary_path(csv, tmp_path, usecols=[0, 1, 2])
     assert a != b
+
+
+# --------------------------------------- eşlenmiş sayfaların bırakılması
+def test_release_pages_keeps_data_readable(tmp_path):
+    """Eşleme yenilendikten sonra da aynı veri okunmalı."""
+    import numpy as np
+    from vibrodiag.io.ingest import array_to_binary
+    from vibrodiag.io.sources import open_source
+
+    rng = np.random.default_rng(3)
+    data = rng.standard_normal((20_000, 3)).astype(np.float32)
+    path = tmp_path / "rel.f32"
+    array_to_binary(data, path, 1000.0, ("X", "Y", "Z"))
+
+    src = open_source(path)
+    before = src.read_channel(5_000, 4_000, "Y").copy()
+    src.release_pages()
+    after = src.read_channel(5_000, 4_000, "Y")
+    assert np.array_equal(before, after)
+    assert src.n_samples == 20_000
+    src.release_pages()
+    assert np.allclose(src.read(0, 10)[:, 0], data[:10, 0])
+    src.close()
+
+
+def test_release_pages_is_safe_while_another_thread_reads(tmp_path):
+    """Okuma sürerken eşleme yenilenirse süreç çökmemeli (kilit korumalı)."""
+    import threading
+
+    import numpy as np
+    from vibrodiag.io.ingest import array_to_binary
+    from vibrodiag.io.sources import open_source
+
+    data = np.arange(60_000 * 2, dtype=np.float32).reshape(60_000, 2)
+    path = tmp_path / "race.f32"
+    array_to_binary(data, path, 1000.0, ("A", "B"))
+    src = open_source(path)
+
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def _reader() -> None:
+        try:
+            while not stop.is_set():
+                got = src.read_channel(1_000, 5_000, "A")
+                assert got[0] == data[1_000, 0]
+        except BaseException as exc:                      # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=_reader)
+    thread.start()
+    try:
+        for _ in range(60):
+            src.release_pages()
+    finally:
+        stop.set()
+        thread.join(10)
+    assert not errors, f"eşzamanlı okuma/yenileme hatası: {errors[0]!r}"
+    src.close()
+
+
+def test_in_memory_source_release_pages_is_a_noop():
+    import numpy as np
+    from vibrodiag.io.sources import InMemorySource
+
+    src = InMemorySource(np.ones((100, 1), np.float32), 100.0, ("A",))
+    src.release_pages()                       # tanımlı olmalı, veri kaybolmamalı
+    assert float(src.read_channel(0, 100, "A").sum()) == 100.0

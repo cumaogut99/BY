@@ -80,9 +80,16 @@ def plan_blocks(
     min_rpm: float = 20.0,
     t_start: float = 0.0,
     max_blocks: Optional[int] = None,
+    t_end: Optional[float] = None,
 ) -> List[Block]:
-    """Kaydı krank turu cinsinden bloklara böler (tembel plan, veri okunmaz)."""
-    t_end = min(duration, profile.t_end)
+    """Kaydı krank turu cinsinden bloklara böler (tembel plan, veri okunmaz).
+
+    `t_start`/`t_end` ile kaydın yalnızca bir DİLİMİ planlanabilir; kullanıcı
+    gezinti grafiğinde bir aralık seçtiğinde blok listesi buna göre kurulur.
+    """
+    limit = min(duration, profile.t_end)
+    t_end = limit if t_end is None else min(float(t_end), limit)
+    t_start = max(0.0, float(t_start))
     if t_end <= t_start:
         return []
     theta_start = float(profile.revs_at(t_start))

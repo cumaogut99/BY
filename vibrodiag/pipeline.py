@@ -17,6 +17,7 @@ Bellek disiplini:
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -124,6 +125,8 @@ class DiagnosticPipeline:
         thresholds: Optional[Thresholds] = None,
         primary_channel: Optional[str] = None,
         max_blocks: Optional[int] = None,
+        t_start: float = 0.0,
+        t_end: Optional[float] = None,
     ):
         self.source = source
         self.profile = profile
@@ -151,6 +154,10 @@ class DiagnosticPipeline:
             antialias=self.ana.antialias,
             detrend=self.ana.detrend,
         )
+        # Analiz aralığı: kullanıcı gezinti grafiğinde bir dilim seçtiyse
+        # bloklar yalnızca o dilim için planlanır (veri okunmaz).
+        self.t_start = max(0.0, float(t_start))
+        self.t_end = float(t_end) if t_end is not None else None
         self.blocks: List[Block] = plan_blocks(
             profile,
             source.duration,
@@ -158,6 +165,8 @@ class DiagnosticPipeline:
             overlap=self.ana.block_overlap,
             min_rpm=self.ana.min_rpm,
             max_blocks=max_blocks,
+            t_start=self.t_start,
+            t_end=self.t_end,
         )
         self._trends = TrendTracker(window=256, baseline_blocks=8)
         self._channel_harmonic_fits: Dict[str, HarmonicFit] = {}
@@ -205,8 +214,51 @@ class DiagnosticPipeline:
         self.stabilizer.reset()
         self._n_seen = 0
 
+    # --- blok arama ---------------------------------------------------------
+    @property
+    def block_starts(self) -> np.ndarray:
+        """Blok başlangıç zamanları (ikili arama için, bir kez kurulur)."""
+        arr = getattr(self, "_block_starts", None)
+        if arr is None or arr.size != len(self.blocks):
+            arr = np.array([b.t0 for b in self.blocks], dtype=np.float64)
+            self._block_starts = arr
+        return arr
+
+    def block_at_time(self, t: float) -> Optional[int]:
+        """Verilen zamanı (saniye) kapsayan bloğun indeksi; yoksa en yakını.
+
+        Blok sayısı yüz binleri bulabildiği için ikili arama kullanılır.
+        """
+        if not self.blocks:
+            return None
+        starts = self.block_starts
+        i = int(np.searchsorted(starts, float(t), side="right")) - 1
+        return int(min(max(i, 0), len(self.blocks) - 1))
+
     # --- ana analiz ---------------------------------------------------------
-    def analyze(self, index: int) -> BlockResult:
+    def analyze(self, index: int, update_state: bool = True) -> BlockResult:
+        """Tek bloğu analiz eder.
+
+        `update_state=False`: trend/NA4*/kararlılık durumları GEÇİCİ kopyalar
+        üzerinde işletilir ve çağrı sonunda geri alınır. İmleç bir bloğa
+        götürüldüğünde o blok yeniden hesaplanır; bu, sıralı taramanın
+        biriktirdiği temel çizgileri bozmadan istenen bloğu göstermeyi sağlar.
+        Böylece TÜM blok sonuçlarını bellekte tutmak gerekmez.
+        """
+        if update_state:
+            return self._analyze(index)
+        saved = (self._trends, self._na4, self.stabilizer,
+                 self._n_seen, self._speed_bin)
+        self._trends = copy.deepcopy(self._trends)
+        self._na4 = copy.deepcopy(self._na4)
+        self.stabilizer = copy.deepcopy(self.stabilizer)
+        try:
+            return self._analyze(index)
+        finally:
+            (self._trends, self._na4, self.stabilizer,
+             self._n_seen, self._speed_bin) = saved
+
+    def _analyze(self, index: int) -> BlockResult:
         import time as _time
         t_start = _time.perf_counter()
         if not (0 <= index < len(self.blocks)):

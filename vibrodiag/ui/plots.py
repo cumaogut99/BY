@@ -341,13 +341,17 @@ class TrendPlot(_BasePlot):
         self._curves: Dict[str, pg.PlotDataItem] = {}
         self.addLegend(offset=(-10, 10))
 
-    def update_series(self, name: str, values: Sequence[float], color: str) -> None:
+    def update_series(self, name: str, values: Sequence[float], color: str,
+                      x: Optional[Sequence[float]] = None) -> None:
+        """`x` verilmezse eğri 0..N-1 blok sırasına çizilir."""
         arr = np.asarray(values, dtype=float)
+        xs = np.arange(arr.size, dtype=float) if x is None else np.asarray(x, dtype=float)
+        n = min(xs.size, arr.size)
         curve = self._curves.get(name)
         if curve is None:
             curve = self.plot(pen=pg.mkPen(color, width=2), name=name)
             self._curves[name] = curve
-        curve.setData(np.arange(arr.size), arr)
+        curve.setData(xs[:n], arr[:n])
 
     def clear_series(self) -> None:
         for c in self._curves.values():

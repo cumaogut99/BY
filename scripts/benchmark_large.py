@@ -26,10 +26,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vibrodiag.config import AppConfig
+from vibrodiag.io.lod import EnvelopeProvider, ensure_lod
 from vibrodiag.io.sources import open_source
 from vibrodiag.io.tacho import RpmProfile
 from vibrodiag.pipeline import DiagnosticPipeline
 from vibrodiag.simulate import FaultSpec, SimulationSpec, simulate_to_file
+from vibrodiag.summary import BlockSummaryStore
 
 
 def _mem_mb() -> tuple[float, float]:
@@ -93,7 +95,39 @@ def main() -> int:
     print(f"Açma        : {open_ms:.1f} ms  "
           f"({source.n_samples:,} örnek/kanal, {source.duration / 60:.1f} dk)")
 
+    # --- zaman ekseni piramidi: gezinti grafiğinin veri kaynağı ---
+    t0 = time.perf_counter()
+    lod = ensure_lod(source, Path(out).parent)
+    lod_s = time.perf_counter() - t0
+    r, p = _mem_mb()
+    if lod is not None:
+        lod_gb = lod.path.stat().st_size / 1e9
+        print(f"LOD üretimi : {lod_s:.1f} s -> {lod_gb:.3f} GB "
+              f"(ham verinin %{100 * lod_gb / size_gb:.1f}'i), "
+              f"{len(lod.levels)} katman "
+              f"(RSS {r:.0f} MB | Private_Dirty {p:.0f} MB)")
+    else:
+        print("LOD üretimi : yapılamadı (ham okumaya düşülecek)")
+
+    # --- tüm kaydın zaman alanı görünümü (navigator'ın yaptığı iş) ---
+    prov = EnvelopeProvider(source, lod)
+    t0 = time.perf_counter()
+    tx, lo, hi = prov.read(0.0, source.duration, 0, max_points=2000)
+    view_ms = (time.perf_counter() - t0) * 1000
+    r, p = _mem_mb()
+    print(f"Tüm kayıt   : {view_ms:.1f} ms -> {tx.size} nokta "
+          f"[{lo.min():.2f}, {hi.max():.2f}] g "
+          f"(RSS {r:.0f} MB | Private_Dirty {p:.0f} MB)")
+
+    # yakınlaştırma: ortadan 1 saniyelik pencere
+    mid = source.duration / 2
+    t0 = time.perf_counter()
+    tx, _, _ = prov.read(mid - 0.5, mid + 0.5, 0, max_points=2000)
+    zoom_ms = (time.perf_counter() - t0) * 1000
+    print(f"1 s pencere : {zoom_ms:.1f} ms -> {tx.size} nokta")
+
     pipe = DiagnosticPipeline(source, profile, cfg)
+    store = BlockSummaryStore()
     print(f"Blok planı  : {pipe.n_blocks:,} blok "
           f"(her biri {cfg.analysis.revs_per_block} krank turu)")
 
@@ -104,6 +138,9 @@ def main() -> int:
     t0 = time.perf_counter()
     for i, idx in enumerate(indices):
         res = pipe.analyze(int(idx))
+        store.append(res)                 # arayüzün tuttuğu TEK birikim
+        if (i + 1) % 16 == 0:             # arayüzdeki periyodik sayfa bırakma
+            source.release_pages()
         r, p = _mem_mb()
         peak_rss, peak_priv = max(peak_rss, r), max(peak_priv, p)
         if i % max(1, n // 8) == 0 or i == n - 1:
@@ -118,15 +155,25 @@ def main() -> int:
           f"{n / total:.1f} blok/s")
     print(f"Veri hızı   : {n * res.block.duration / total:.1f}x gerçek zaman")
     print(f"Zirve       : RSS {peak_rss:.0f} MB | Private_Dirty {peak_priv:.0f} MB")
+    full_mb = store.bytes_per_block * pipe.n_blocks / 1e6
+    print(f"Özet deposu : blok başına {store.bytes_per_block} B -> "
+          f"tüm kayıt için {full_mb:.1f} MB ({pipe.n_blocks:,} blok)")
     print(f"Artış       : Private_Dirty +{peak_priv - base_priv:.0f} MB "
           f"({size_gb:.1f} GB dosya için)")
     print(f"Oran        : işlenen veri / kullanılan özel bellek = "
           f"{size_gb * 1000 / max(peak_priv - base_priv, 1e-9):.0f}x")
 
+    if lod is not None:
+        lod_file = lod.path
+        lod.close()
+    else:
+        lod_file = None
     source.close()
     if not args.keep:
         out.unlink(missing_ok=True)
         out.with_suffix(out.suffix + ".meta.json").unlink(missing_ok=True)
+        if lod_file is not None:
+            lod_file.unlink(missing_ok=True)
     return 0
 
 

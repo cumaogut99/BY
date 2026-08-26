@@ -23,6 +23,17 @@ python -m vibrodiag.cli analyze --data data/sim.f32 --rpm data/sim.rpm.csv --csv
 python run.py --data data/sim.f32 --rpm data/sim.rpm.csv
 ```
 
+Arayüzde üstteki gezinti grafiği kaydın **tamamını** gösterir: taralı bölgeyle
+analiz aralığını seçer, imleçle hangi bloğun spektrumlarına bakacağınızı
+belirlersiniz (§7). Yalnızca bir aralığı komut satırından analiz etmek için:
+
+```bash
+python -m vibrodiag.cli analyze --data data/sim.f32 --rpm data/sim.rpm.csv \
+       --t-start 12.4 --t-end 88.2
+
+python -m vibrodiag.cli lod --data data/sim.f32   # zaman ekseni piramidini incele
+```
+
 Kinematik frekansları görmek için:
 
 ```bash
@@ -239,9 +250,16 @@ th = Thresholds.load("esikler.json")
 | Ölçüt | Değer |
 |---|---|
 | Dosya açma | **0.3 ms** (bellek eşleme) |
-| Blok başına analiz | **140 ms** (3 kanal, tam hat) |
-| İşleme hızı | **10.2× gerçek zaman** |
-| Özel bellek (Private_Dirty) artışı | **+76 MB — blok 0'dan 10.850'ye kadar SABİT** |
+| `.tlod` piramidi üretimi | **9.3 s** (tek tarama) → **21 MB** = ham verinin **%1,0**'i |
+| Tüm kaydın zaman alanı görünümü | **0,5 ms** → 1.272 nokta (4,6 saatlik kayıt) |
+| 1 s'lik pencereye yakınlaşma | **0,4 ms** → 2.000 nokta |
+| Blok başına analiz | **126 ms** (3 kanal, tam hat) |
+| İşleme hızı | **11,3× gerçek zaman** |
+| Özel bellek (Private_Dirty) | **152 MB — blok 0'dan 10.850'ye kadar SABİT** |
+| Yerleşik bellek (VmRSS) | **~200 MB — blok sayısıyla artmıyor** |
+| Blok özeti (skaler) | **292 B/blok** → 10.850 blok için **3,2 MB** |
+
+Tüm kayıt için toplam **~200 MB**; hedeflenen 1 GB sınırının çok altında.
 
 Mimari kararlar:
 
@@ -256,9 +274,57 @@ Mimari kararlar:
 * **Trend durumu yalnızca skaler biriktirir** (kayan pencere + NA4\* temel çizgisi).
 * **UI'ya giden diziler zaten seyreltilmiştir** — min/max seyreltme kullanılır,
   böylece nokta sayısı sabitken transient darbeler kaybolmaz.
-* **Arayüz halka tamponda (ring buffer) son 240 bloğu tutar**; saatlerce süren
-  kayıtlarda bile arayüz belleği sabit kalır.
+* **Zaman ekseni LOD piramidi (`.tlod`).** Ham veri ilk yüklendiğinde bir kez
+  taranır ve yanına çok katmanlı bir min/max piramidi yazılır (§6.1). Gezinti
+  grafiği kaydın tamamını bu piramitten çizer; ham veri RAM'e alınmaz.
+* **Arayüz tek bir blok sonucunu tutar.** Sıralı taramadan yalnızca *skaler*
+  indeksler sütunlu bir depoda biriktirilir (`vibrodiag/summary.py`); ağır
+  diziler imleç bir bloğa götürüldüğünde yeniden hesaplanır. Böylece bellek
+  blok sayısıyla değil, tek blokla sınırlıdır ve hiçbir blok "bellekte değil"
+  durumuna düşmez.
+* **Eşlenmiş sayfalar periyodik olarak bırakılır.** Uzun bir tarama boyunca
+  memmap'in dokunulan her sayfası sürecin adres alanında kalır; sayfalar temiz
+  olduğu için işletim sistemi baskı altında geri alır, ama görev yöneticisinde
+  dosya boyutuna yaklaşan bir "kullanım" görünürdü. `SignalSource.release_pages()`
+  eşlemeyi 128 blokta bir yeniler → ölçülen bellek blok sayısından bağımsız.
+  Piramit üretimi de memmap yerine düz dosya okuma kullanır (aynı sebeple:
+  RSS 2.098 MB → 191 MB).
 * **Tüm ağır iş QThread'de**; UI hiçbir zaman bloklanmaz.
+
+### 6.1 `.tlod` — zaman ekseni LOD piramidi
+
+10 GB'lık bir kayıtta "kaydın tamamını göster" isteği ham veriyi RAM'e almadan
+karşılanamaz: ekranda birkaç bin piksel sütunu olsa da her sütun için
+milyonlarca örneğin min/max'ı gerekir. Çözüm, ham veri **ilk yüklendiğinde**
+bir kez üretilen çok katmanlı bir min/max piramididir:
+
+```
+katman 0 : her   256 örnek -> (min, max)        ~ ham verinin %3'ü
+katman 1 : katman 0'ın her 4 kovası -> (min, max)
+katman 2 : ...   (her katman 4 kat kabalaşır)
+en üst   : tüm kayıt birkaç bin kovada
+```
+
+Dosya biçimi (`vibrodiag/io/lod.py`):
+
+```
+[0:8]     sihirli sayı  b"VDTLOD\x01\x00"
+[8:12]    uint32  başlık uzunluğu
+[12:..]   JSON başlık: kaynak damgası (örnek sayısı, boyut, mtime) + katman tablosu
+[4096:]   katman verileri: float32, şekil (n_kova, n_kanal, 2)
+```
+
+* **Seçim.** İstenen aralık için *yeterli çözünürlükteki en kaba* katman
+  seçilir ve yalnızca o katmanın ilgili **dilimi** okunur (memmap → sayfa
+  başına maliyet). Katman 0'dan daha yakına inildiğinde doğrudan ham veri
+  okunur; o noktada okunacak örnek sayısı zaten küçüktür.
+* **Tepe koruma.** Her kovada min *ve* max saklandığı için tek örneklik
+  darbeler hiçbir katmanda kaybolmaz (test: `tests/test_lod.py`).
+* **Önbellek.** Piramit ham veriden türetilebilir; silinirse yeniden üretilir.
+  Başlıktaki kaynak damgası tutmazsa (dosya değişmişse) yok sayılıp yenilenir.
+  Yazılabilir dizin yoksa gezinti grafiği ham okumaya düşer.
+* **Maliyet.** Toplam boyut ham verinin ~%1'i; üretim tek geçişli ve sabit
+  bellekli (2 GB için 9,3 s).
 
 ### İki kritik doğruluk düzeltmesi
 
@@ -287,6 +353,12 @@ FM4=17.71 ve NA4\*=20.61 kırmızı, teşhis kutusunda hatalı dişli adıyla
 raporlanıyor.*
 
 ```
++------------------------------------------------------------------+
+| ZAMAN ALANI - TÜM KAYIT   [ analiz aralığı ]   | imleç            |
+|  (min/max zarfı, .tlod piramidinden - RAM'e alınmadan)           |
++------------------------------------------------------------------+
+| [Tüm Kayıt] [Görüneni Seç]  Aralık: 12.40 - 88.20 s (1.240 blok) |
+|                                  ◀ ▶  Blok 37/1240 | t = ... s   |
 +---------------------------------------+--------------------------+
 | 1. Zaman/Açı dalga formu              | Sağlık skoru (renkli)    |
 |    (ham sinyal veya TSA)              | İndeks tablosu           |
@@ -300,9 +372,10 @@ raporlanıyor.*
 +---------------------------------------| İndeks trend grafiği     |
 | 4. Zarf spektrumu (order ekseninde)   |                          |
 +---------------------------------------+--------------------------+
-| Blok gezinme kaydırıcısı | canlı takip | ilerleme çubuğu          |
-+------------------------------------------------------------------+
 ```
+
+> Not: `docs/arayuz.png` gezinti grafiği eklenmeden önce alınmıştır; alt
+> paneller ve teşhis panosu aynıdır.
 
 **Araç çubuğu seçenekleri**
 
@@ -318,25 +391,51 @@ Order spektrumu açısal Nyquist'in %80'ine kadar hesaplanır; varsayılan gör�
 kavrama bölgesine odaklanır, fare tekerleğiyle rezonans bölgesine kadar
 uzaklaştırılabilir.
 
-### Analiz akışı: duraklat / devam et / dondur
+### Gezinti grafiği: aralık seçimi ve imleç
 
-Analiz **canlı veri toplama değildir** — kayıt bloklara bölünür ve bloklar
-sırayla işlenirken sonuçlar geldikçe ekrana yansır. Ekranda değerlerin akması
-işlemin ilerlemesidir, benzetim değildir.
+Uygulama **önceden toplanmış** kayıtlarla çalışır; canlı veri toplama ya da
+canlı takip yoktur. Ne inceleneceğini üstteki gezinti grafiği belirler:
+
+* **Tüm kayıt görünür.** Zaman alanı min/max zarfı `.tlod` piramidinden çizilir
+  (§6.1); saatlerce süren bir kayıt bile milisaniyeler içinde ekrana gelir ve
+  RAM'e alınmaz. Fare tekerleğiyle yakınlaşıldıkça daha ince katman seçilir,
+  yeterince yakınlaşınca ham veri okunur.
+* **Analiz aralığı** — taralı bölge. Kenarlarından tutulup boyutlandırılır,
+  ortasından tutulup kaydırılır; *Tüm Kayıt* ve *Görüneni Seç* düğmeleri
+  kısayoldur. **Yalnızca bu aralık bloklara bölünür**: 4 saatlik bir kayıttan
+  ilgilendiğiniz 3 dakikayı seçmek analiz süresini de o oranda kısaltır.
+  (Komut satırında karşılığı: `analyze --t-start 12.4 --t-end 88.2`.)
+* **İmleç** — sarı dikey çizgi. Grafikte bir yere tıklamak ya da çizgiyi
+  sürüklemek imleci taşır; `◀ ▶` düğmeleri blok blok ilerletir. **Alttaki dört
+  panel (dalga formu, order spektrumu, kurtogram, zarf spektrumu) daima
+  imlecin bulunduğu bloğun verisini gösterir.** İmlecin düştüğü blok grafikte
+  ayrıca vurgulanır.
+* **Blok gerektiğinde hesaplanır.** Tüm blok sonuçları bellekte tutulmaz;
+  imleç bir bloğa götürüldüğünde o blok arka planda yeniden hesaplanır
+  (~130 ms) ve etiketin başındaki `⧗` hesap bitene kadar görünür. Bu yüzden
+  hiçbir blok "bellekte değil" durumuna düşmez — kaydın herhangi bir yerine,
+  istediğiniz sırada dönebilirsiniz.
+
+### Analiz akışı: duraklat / devam et
+
+Seçili aralık *Analizi Başlat* ile baştan sona taranır; trend eğrisi ve CSV
+dışa aktarımı bu taramanın skaler çıktısından beslenir.
 
 * **Duraklat** — işlenen blok tamamlanınca durur. Düğme *"Devam Et (blok N/M)"*
   hâline gelir ve analiz **kaldığı yerden** sürer; trend ve NA4\* temel
   çizgileri korunur. Baştan başlamak için *Baştan Başlat* kullanılır (bu,
   temel çizgileri de sıfırlar).
-* **Canlı takip** — kapatıldığında ekran o anki blokta **dondurulur**, analiz
-  arka planda sürmeye devam eder. Blok etiketi sarıya döner ve
-  `DONDURULDU ▸ Blok 12/37 | t = 18.36 – 19.82 s | 1315 d/dk` biçiminde
-  **hangi ana ait olduğunu** yazar. Kaydırıcıyla geçmiş bloklara bakmak canlı
-  takibi kendiliğinden kapatır.
-* **Ekran tazeleme kısıtlaması** — sonuçların *hepsi* biriktirilir, ancak ekran
-  saniyede en çok 5 kez tazelenir. Ölçüm: çizim blok başına ~155 ms, analiz
-  ~139 ms sürüyordu; her bloğu çizmek toplam süreyi neredeyse ikiye
-  katlıyordu. Son blok her hâlükârda çizilir.
+* **Tarama sürerken imleç serbesttir.** İmleç isteği tarama iş parçacığının
+  kendisine bırakılır ve blok sınırında karşılanır; böylece tek `DiagnosticPipeline`
+  iki iş parçacığından aynı anda kullanılmaz. İmleç hesabı `update_state=False`
+  ile yapılır: trend ve NA4\* temel çizgileri **bozulmaz** (test:
+  `tests/test_range_and_summary.py::test_preview_does_not_disturb_sequential_state`).
+* **Ekran tazeleme kısıtlaması** — blokların *hepsi* özet deposuna işlenir,
+  ancak trend/etiket tazelemesi saniyede en çok 5 kezdir. Ölçüm: çizim blok
+  başına ~155 ms, analiz ~139 ms sürüyordu; her bloğu çizmek toplam süreyi
+  neredeyse ikiye katlıyordu.
+* **Aralık değiştirilirse** tarama durur ve birikim sıfırlanır: gösterilen
+  trend her zaman *ekranda seçili olan* aralığa aittir.
 
 ---
 
@@ -421,11 +520,13 @@ vibrodiag/
 ├── config.py              # dişli kutusu / edinim / analiz konfigürasyonu
 ├── kinematics.py          # frekans ve order hesapları, spektrum işaretçileri
 ├── indicators.py          # FM0, FM4, M6A, M8A, NA4*, SLF + trend takibi
-├── pipeline.py            # blok bazlı analiz hattı (orkestrasyon)
+├── pipeline.py            # blok bazlı analiz hattı (orkestrasyon, aralık desteği)
+├── summary.py             # blok başına SKALER indeks deposu (sütunlu)
 ├── simulate.py            # sentetik veri üreteci (hata enjeksiyonlu)
 ├── cli.py                 # komut satırı arayüzü
 ├── io/
-│   ├── sources.py         # bellek eşlemeli sinyal kaynakları
+│   ├── sources.py         # bellek eşlemeli sinyal kaynakları (+ sayfa bırakma)
+│   ├── lod.py             # .tlod zaman ekseni min/max piramidi
 │   ├── ingest.py          # CSV/metin → memmap akış dönüşümü
 │   └── tacho.py           # devir profili, açı entegrasyonu
 ├── dsp/
@@ -442,9 +543,10 @@ vibrodiag/
 │   └── rules.py           # R1–R6 kural setleri + kalıcılık filtresi
 └── ui/
     ├── main_window.py     # ana pencere
+    ├── navigator.py       # tüm kaydın zaman alanı + aralık seçimi + imleç
     ├── plots.py           # 4 grafik paneli
     ├── panels.py          # teşhis panosu
-    └── workers.py         # arka plan iş parçacıkları
+    └── workers.py         # arka plan iş parçacıkları (yükleme/tarama/önizleme)
 ```
 
 ---
@@ -452,7 +554,7 @@ vibrodiag/
 ## 10. Test
 
 ```bash
-python -m pytest tests -q                      # 157 test (Qt yoksa 131 geçer, 7 atlanır)
+python -m pytest tests -q                      # 152 test (Qt yoksa arayüz testleri atlanır)
 python scripts/benchmark_large.py --size-gb 2  # bellek/hız kıyaslaması
 ```
 
@@ -461,6 +563,14 @@ tracking (devir rampasında order kilitlenmesi), TSA bastırma oranı, ayrışt�
 tamlığı, LS kestirim doğruluğu, kurtogram/zarf, indeks referans değerleri,
 kural motoru, arayüz duman testleri ve **uçtan uca hata → doğru dişli**
 senaryoları (her dişli ve her şaft için ayrı ayrı doğrulanır).
+
+Bellek/gezinti tarafında ayrıca: `.tlod` piramidinin tek örneklik tepeleri
+koruduğu, kaba katmanın gerçek min/max ile örtüştüğü, önbelleğin gereksiz yere
+yeniden üretilmediği ve bozuk/eskimiş piramidin yenilendiği
+(`tests/test_lod.py`); aralık seçiminin blok planını daralttığı, imleç
+önizlemesinin sıralı tarama durumlarını bozmadığı ve skaler özet deposunun
+sütun başına sabit bellek kullandığı (`tests/test_range_and_summary.py`);
+eşleme yenilenirken eşzamanlı okumanın çökmediği (`tests/test_io.py`).
 
 Arayüz testleri Qt kurulu değilse otomatik atlanır — çekirdek analiz katmanının
 Qt bağımlılığı yoktur, başsız (headless) sunucuda da çalışır.
@@ -517,6 +627,12 @@ En hızlı yol ham `float32` interleaved ikili dosya (`.f32`) +
 
 `.npy` ve CSV/TXT de desteklenir; CSV ilk açılışta akışla `.f32`'ye çevrilip
 önbelleğe alınır (`~/.vibrodiag/cache`).
+
+**`.tlod` yan dosyası** — ham veri ilk yüklendiğinde yanına zaman ekseni LOD
+piramidi yazılır (§6.1); gezinti grafiği kaydın tamamını bundan çizer. Ham
+veriden türetilebilir bir önbellektir: silinebilir, ikinci açılışta yeniden
+üretilmez, dosya değişirse kendiliğinden yenilenir. Veri dizini yazılabilir
+değilse `~/.vibrodiag/cache` altına düşer.
 
 **Devir verisi** — iki kolonlu CSV:
 

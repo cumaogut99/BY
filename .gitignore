@@ -12,4 +12,6 @@ data/
 *.raw
 *.npy
 *.meta.json
+*.tlod
+*.tlod.part
 .vibrodiag/

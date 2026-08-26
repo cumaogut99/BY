@@ -106,10 +106,10 @@ def test_main_window_shows_result(qapp, analysed):
     win = MainWindow()
     win.source, win.profile, win.pipeline = pipe.source, pipe.profile, pipe
     win.cmb_channel.addItems(list(pipe.source.channel_names))
-    win.slider.setRange(0, pipe.n_blocks - 1)
     win._draw_interval_ms = 0.0        # bu test içeriği ölçüyor, kısıtlamayı değil
     for res in results:
-        win.on_result(res)
+        win.on_result(res)             # tarama: yalnızca skaler özet biriktirir
+    win.on_preview_ready(results[-1])  # imleç bloğu: paneller bunu gösterir
     win.show()
     qapp.processEvents()
 
@@ -126,9 +126,25 @@ def test_main_window_shows_result(qapp, analysed):
     win.close()
 
 
-def test_ring_buffer_caps_memory(qapp):
+def test_summary_store_keeps_every_block_without_arrays(qapp, analysed):
+    """Tüm bloklar özet deposunda kalır; ağır diziler yalnızca TEK blok için.
+
+    Eski davranışta son N sonuç bir halka tamponda tutulur, geriye gidilince
+    "blok artık bellekte değil" denirdi. Artık her bloğun skalerleri saklanır
+    ve ağır diziler gerektiğinde yeniden hesaplanır.
+    """
+    pipe, results = analysed
     win = MainWindow()
-    assert win.results.maxlen == MainWindow.MAX_CACHED_RESULTS
+    win.pipeline = pipe
+    for res in results:
+        win.on_result(res)
+
+    assert len(win.summaries) == len(results), "blok özeti kayboldu"
+    blocks = win.summaries.column("block").astype(int).tolist()
+    assert blocks == [r.index for r in results]
+    # depo blok başına yalnızca birkaç yüz bayt büyür (dizi tutulmaz)
+    assert win.summaries.bytes_per_block < 2048
+    assert win.summaries.nbytes() <= win.summaries.bytes_per_block * win.summaries.capacity
     win.close()
 
 
@@ -137,7 +153,7 @@ def test_export_writes_csv(qapp, analysed, tmp_path, monkeypatch):
     win = MainWindow()
     win.pipeline = pipe
     for res in results:
-        win.results.append(res)
+        win.summaries.append(res)
     out = tmp_path / "trend.csv"
     monkeypatch.setattr(
         QtWidgets.QFileDialog, "getSaveFileName",
@@ -330,7 +346,6 @@ def test_analysis_signals_arrive_on_the_gui_thread(qapp, sim_factory):
     win.source, win.profile = source, profile
     win.cmb_channel.addItems(list(source.channel_names))
     win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
-    win.slider.setRange(0, win.pipeline.n_blocks - 1)
 
     probe_result, probe_progress = _ThreadProbe(), _ThreadProbe()
     worker = AnalysisWorker(win.pipeline, max_blocks=4)
@@ -350,7 +365,7 @@ def test_analysis_signals_arrive_on_the_gui_thread(qapp, sim_factory):
         "sonuç sinyali işçi iş parçacığında teslim edildi"
     assert all(t is gui_thread for t in probe_progress.threads), \
         "ilerleme sinyali işçi iş parçacığında teslim edildi"
-    assert len(win.results) == 4
+    assert len(win.summaries) == 4
     win.close()
 
 
@@ -411,16 +426,16 @@ def test_pause_and_resume_covers_every_block(qapp, sim_factory):
     win.on_run()
     timer = QtCore.QElapsedTimer()
     timer.start()
-    while len(win.results) < 3 and timer.elapsed() < 60_000:
+    while len(win.summaries) < 3 and timer.elapsed() < 60_000:
         qapp.processEvents()
     win.on_stop()
     while win._worker is not None and timer.elapsed() < 90_000:
         qapp.processEvents()
 
-    paused_count = len(win.results)
+    paused_count = len(win.summaries)
     total = win.pipeline.n_blocks
     assert 0 < paused_count < total, "duraklatma çalışmadı"
-    assert win._paused_at == win.results[-1].index + 1
+    assert win._paused_at == int(win.summaries.last("block")) + 1
     assert "Devam Et" in win.btn_run.text()
     assert not win.btn_restart.isHidden()
 
@@ -429,7 +444,7 @@ def test_pause_and_resume_covers_every_block(qapp, sim_factory):
     while win._worker is not None and timer.elapsed() < 180_000:
         qapp.processEvents()
 
-    indices = [r.index for r in win.results]
+    indices = win.summaries.column("block").astype(int).tolist()
     assert indices == sorted(indices), "bloklar sırasız"
     assert len(indices) == len(set(indices)), "blok tekrarlandı"
     assert set(indices) == set(range(total)), "blok atlandı"
@@ -449,77 +464,211 @@ def test_new_data_clears_pause_state(qapp, sim_factory, tmp_path):
     array_to_binary(np.zeros((1000, 3), np.float32), tmp_path / "n.f32",
                     10_000.0, ("X", "Y", "Z"))
     from vibrodiag.io.sources import open_source
-    win.on_data_loaded(open_source(tmp_path / "n.f32"))
-    assert win._paused_at is None and win.pipeline is None
+    new_source = open_source(tmp_path / "n.f32")
+    win.on_data_loaded(new_source)
+    # duraklatma durumu düşer; hat yeni kaynak için baştan kurulur
+    assert win._paused_at is None
+    assert win.pipeline is None or win.pipeline.source is new_source
+    assert win.summaries.capacity and len(win.summaries) == 0
     win.close()
 
 
 # --------------------------------------------- ekran tazeleme kısıtlaması
 def test_display_is_throttled_but_no_result_is_lost(qapp, sim_factory):
-    """Her blok çizilmez ama her blok BİRİKTİRİLİR."""
+    """Trend/etiket her blokta tazelenmez ama her blok BİRİKTİRİLİR."""
     from PySide6 import QtCore
     source, profile = sim_factory("throttle", (), 30.0)
     win = MainWindow()
     win.source, win.profile = source, profile
-    win._draw_interval_ms = 10_000.0                 # çizimi fiilen kapat
+    win._draw_interval_ms = 10_000.0                 # tazelemeyi fiilen kapat
 
     drawn = []
-    original = win._show_result
-    win._show_result = lambda res: (drawn.append(res.index), original(res))
+    original = win._update_trend_plot
+    win._update_trend_plot = lambda: drawn.append(len(win.summaries))  # type: ignore
 
     win.on_run()
     timer = QtCore.QElapsedTimer()
     timer.start()
     while win._worker is not None and timer.elapsed() < 180_000:
         qapp.processEvents()
+    win._update_trend_plot = original                # type: ignore[assignment]
 
     total = win.pipeline.n_blocks
-    assert len(win.results) == total, "sonuç kaybı var"
+    assert len(win.summaries) == total, "sonuç kaybı var"
     assert len(drawn) < total, "kısıtlama çalışmadı"
-    # son blok her hâlükârda çizilmeli
-    assert drawn[-1] == total - 1
     win.close()
 
 
-def test_frozen_label_states(qapp, sim_factory):
-    """Canlı takip kapalıyken etiket hangi bloğun görüldüğünü söylemeli."""
-    source, profile = sim_factory("frozen", (), 16.0)
+# --------------------------------------------- gezinti grafiği (navigator)
+def test_navigator_range_limits_the_analysis(qapp, sim_factory):
+    """Seçilen aralık dışındaki bloklar hiç planlanmamalı."""
+    source, profile = sim_factory("navrange", (), 40.0)
+    win = MainWindow()
+    win.profile = profile
+    win.on_data_loaded(source)
+    qapp.processEvents()
+
+    full = win._ensure_pipeline().n_blocks
+    win.navigator.set_range(10.0, 25.0)
+    qapp.processEvents()
+
+    pipe = win._ensure_pipeline()
+    assert pipe.n_blocks < full, "aralık seçimi blok sayısını daraltmadı"
+    assert pipe.blocks[0].t0 >= 10.0 - 1e-6
+    assert pipe.blocks[-1].t1 <= 25.0 + 1e-6
+    assert "10.00 – 25.00 s" in win.lbl_range.text()
+    win.close()
+
+
+def test_cursor_selects_the_block_shown_in_the_spectra(qapp, sim_factory):
+    """İmleç hangi bloktaysa paneller o bloğu göstermeli."""
+    from PySide6 import QtCore
+    source, profile = sim_factory("navcursor", (), 30.0)
+    win = MainWindow()
+    win.profile = profile
+    win.on_data_loaded(source)
+    qapp.processEvents()
+
+    win.navigator.set_cursor(18.0)
+    qapp.processEvents()
+    expected = win.pipeline.block_at_time(18.0)
+
+    # imleç bloğu arka planda hesaplanır (tüm sonuçlar bellekte tutulmaz)
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while win._current is None and timer.elapsed() < 60_000:
+        qapp.processEvents()
+
+    assert win._current is not None, "imleç bloğu hesaplanmadı"
+    assert win._current.index == expected
+    assert win.plot_order.curve.xData.size > 0
+    band = win.navigator.block_band.getRegion()
+    assert band[0] <= 18.0 <= band[1], "blok bandı imleci kapsamıyor"
+    assert f"Blok {expected + 1}/" in win.lbl_block.text()
+    win.close()
+
+
+def test_no_block_is_ever_out_of_memory(qapp, sim_factory):
+    """Tarama bittikten sonra İLK bloğa dönmek de bir sonuç üretmeli.
+
+    Eski halka tamponda geriye gidince "blok artık bellekte değil" denirdi;
+    artık blok yeniden hesaplanır.
+    """
+    from PySide6 import QtCore
+    source, profile = sim_factory("noevict", (), 30.0)
+    win = MainWindow()
+    win.profile = profile
+    win.on_data_loaded(source)
+    qapp.processEvents()
+
+    win.on_run()
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while win._worker is not None and timer.elapsed() < 180_000:
+        qapp.processEvents()
+    assert len(win.summaries) == win.pipeline.n_blocks
+
+    first = win.pipeline.blocks[0]
+    win.navigator.set_cursor(0.5 * (first.t0 + first.t1))
+    timer.restart()
+    while (win._current is None or win._current.index != 0) and timer.elapsed() < 60_000:
+        qapp.processEvents()
+
+    assert win._current is not None and win._current.index == 0
+    assert "bellekte değil" not in win.statusBar().currentMessage()
+    win.close()
+
+
+def test_step_buttons_walk_block_by_block(qapp, sim_factory):
+    source, profile = sim_factory("navstep", (), 30.0)
+    win = MainWindow()
+    win.profile = profile
+    win.on_data_loaded(source)
+    qapp.processEvents()
+
+    win.navigator.set_cursor(win.pipeline.blocks[2].t0 + 0.01)
+    start = win.pipeline.block_at_time(win.navigator.cursor_time())
+    win.step_block(+1)
+    assert win.pipeline.block_at_time(win.navigator.cursor_time()) == start + 1
+    win.step_block(-1)
+    assert win.pipeline.block_at_time(win.navigator.cursor_time()) == start
+    win.close()
+
+
+def test_block_label_reports_the_cursor_block(qapp, sim_factory):
+    """Etiket imlecin bulunduğu bloğu ve zaman aralığını söylemeli."""
     from vibrodiag.config import AppConfig
     from vibrodiag.pipeline import DiagnosticPipeline
+    source, profile = sim_factory("label", (), 16.0)
     win = MainWindow()
     win.source, win.profile = source, profile
     win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
     res = win.pipeline.analyze(2)
-    win.results.append(res)
-    win._show_result(res)
+    win.on_preview_ready(res)
 
     text = win.lbl_block.text()
     assert "Blok 3/" in text                          # 1 tabanlı gösterim
     assert f"{res.block.t0:.2f}" in text and f"{res.block.t1:.2f}" in text
-    assert "DONDURULDU" not in text                   # analiz çalışmıyor
+    assert "⧗" not in text                            # gösterilen blok güncel
 
-    win._worker = object()                            # analiz sürüyormuş gibi
-    win.chk_follow.setChecked(False)
-    win._update_block_label(res)
-    assert "DONDURULDU" in win.lbl_block.text()
-    win._worker = None
+    win._update_block_label(0)                        # imleç başka bloğa gitti
+    assert "⧗" in win.lbl_block.text()                # hesap bekleniyor
     win.close()
 
 
-def test_slider_navigation_turns_off_live_follow(qapp, sim_factory):
-    from vibrodiag.config import AppConfig
-    from vibrodiag.pipeline import DiagnosticPipeline
-    source, profile = sim_factory("slider", (), 16.0)
+def test_first_block_is_shown_without_running_the_sweep(qapp, sim_factory):
+    """Canlı takip yok: veri+devir gelince ilk blok kendiliğinden gösterilir."""
+    from PySide6 import QtCore
+    source, profile = sim_factory("initial", (), 20.0)
     win = MainWindow()
-    win.source, win.profile = source, profile
-    win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
-    for i in range(3):
-        win.results.append(win.pipeline.analyze(i))
-    win.slider.setRange(0, win.pipeline.n_blocks - 1)
-    win.chk_follow.setChecked(True)
+    win.profile = profile
+    win.on_data_loaded(source)               # profil zaten hazır -> ilk blok
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while win._current is None and timer.elapsed() < 60_000:
+        qapp.processEvents()
 
-    win.slider.setValue(1)
+    assert win._current is not None, "ilk blok gösterilmedi"
+    assert len(win.summaries) == 0, "tarama çalışmadan özet birikti"
+    assert win.plot_wave.curve.xData.size > 0
+    win.close()
+
+
+def test_cursor_request_during_sweep_is_served_by_the_same_thread(qapp, sim_factory):
+    """Tarama sürerken imleç isteği aynı iş parçacığında karşılanmalı.
+
+    Tek `DiagnosticPipeline` iki iş parçacığından kullanılırsa iç tamponlar
+    bozulur; istek tarama işçisine bırakılır ve blok sınırında yanıtlanır.
+    """
+    from PySide6 import QtCore
+    source, profile = sim_factory("sweeppreview", (), 30.0)
+    win = MainWindow()
+    win.profile = profile
+    win.on_data_loaded(source)
     qapp.processEvents()
-    assert not win.chk_follow.isChecked(), "gezinme canlı takibi kapatmadı"
-    assert "Blok 2/" in win.lbl_block.text()
+
+    win.on_run()
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while len(win.summaries) < 2 and timer.elapsed() < 90_000:
+        qapp.processEvents()
+
+    target = win.pipeline.n_blocks - 1
+    block = win.pipeline.blocks[target]
+    win._pending_preview = target
+    win._fire_preview()
+    assert win._preview_worker is None, "tarama sürerken ayrı önizleme işçisi açıldı"
+
+    previews = []
+    win._worker.preview.connect(previews.append)
+    while not previews and win._worker is not None and timer.elapsed() < 180_000:
+        qapp.processEvents()
+    while win._worker is not None and timer.elapsed() < 240_000:
+        qapp.processEvents()
+
+    assert previews, "imleç isteği karşılanmadı"
+    assert previews[-1].index == target
+    assert previews[-1].block.t0 == pytest.approx(block.t0)
+    # tarama yine de eksiksiz tamamlanmalı (önizleme durumu bozmadı)
+    assert len(win.summaries) == win.pipeline.n_blocks
     win.close()

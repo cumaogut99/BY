@@ -14,10 +14,19 @@ Hızlı başlangıç:
 
     source  = open_source("kayit.f32")            # bellek eşlemeli, anında açılır
     profile = load_rpm_csv("devir.csv")
-    pipe    = DiagnosticPipeline(source, profile, AppConfig())
+    pipe    = DiagnosticPipeline(source, profile, AppConfig(),
+                                 t_start=10.0, t_end=25.0)   # yalnızca bu dilim
 
     for result in pipe.iter_results():            # blok blok akış
         print(result.report.as_text())
+
+Tüm kaydın zaman alanını çizmek için `.tlod` piramidi kullanılır; ham veri
+RAM'e alınmaz:
+
+    from vibrodiag.io.lod import EnvelopeProvider, ensure_lod
+
+    view = EnvelopeProvider(source, ensure_lod(source))
+    t, ymin, ymax = view.read(0.0, source.duration, "X", max_points=2000)
 """
 
 from .config import (
@@ -30,6 +39,7 @@ from .diagnosis.rules import DiagnosticReport, Finding, RuleEngine
 from .diagnosis.thresholds import Severity, Thresholds
 from .kinematics import KinematicState, compute_state
 from .pipeline import BlockResult, DiagnosticPipeline
+from .summary import BlockSummaryStore
 
 __version__ = "1.0.0"
 
@@ -39,6 +49,7 @@ __all__ = [
     "AppConfig",
     "GearboxConfig",
     "BlockResult",
+    "BlockSummaryStore",
     "DiagnosticPipeline",
     "DiagnosticReport",
     "Finding",

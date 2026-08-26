@@ -1,15 +1,27 @@
-"""Ana pencere: 4 grafik paneli + teşhis panosu.
+"""Ana pencere: zaman ekseni gezintisi + 4 grafik paneli + teşhis panosu.
 
 Yerleşim:
-    +-------------------------------------------------+------------------+
-    | 1. Zaman/Açı dalga formu | 2. Order spektrumu    | Sağlık skoru     |
-    |--------------------------|-----------------------| İndeks tablosu   |
-    | 3. Fast Kurtogram        | 4. Zarf spektrumu     | Çıkarım metni    |
-    +-------------------------------------------------+------------------+
+    +-------------------------------------------------------------------+
+    | Zaman Alanı - TÜM KAYIT  [analiz aralığı]  [imleç]                 |
+    | Aralık: 12.4 - 88.2 s (1.240 blok)   ◀ Blok 37/1240 ▶              |
+    +--------------------------+------------------------+---------------+
+    | 1. Zaman/Açı dalga formu | 2. Order spektrumu     | Sağlık skoru  |
+    |--------------------------|------------------------| İndeks tablosu|
+    | 3. Fast Kurtogram        | 4. Zarf spektrumu      | Çıkarım metni |
+    +--------------------------+------------------------+---------------+
+
+Çalışma modeli (önceden toplanmış veri):
+  * Üstteki gezinti grafiği kaydın TAMAMINI gösterir. Veri RAM'e alınmaz;
+    `.tlod` piramidinden yalnızca ekrana düşecek min/max kovaları okunur.
+  * Kullanıcı taralı bölgeyle ANALİZ ARALIĞINI seçer; bloklar yalnızca bu
+    aralık için planlanır.
+  * İMLEÇ hangi bloğun üzerindeyse, alttaki dört panel o bloğun verisini
+    gösterir. İlgili blok gerektiğinde YENİDEN hesaplanır; bu yüzden hiçbir
+    blok "bellekte değil" durumuna düşmez.
+  * Sıralı taramadan yalnızca SKALER indeksler biriktirilir (trend + CSV).
+    Ağır diziler tek bir blok için, o an ekranda olan blok için tutulur.
 
 Tüm ağır iş arka planda (QThread) yapılır; UI hiçbir zaman bloklanmaz.
-Sonuçlar sınırlı bir halka tamponda (ring buffer) tutulur -> uzun kayıtlarda
-bellek tüketimi sabit kalır.
 """
 
 from __future__ import annotations
@@ -17,20 +29,23 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections import deque
 from pathlib import Path
-from typing import Deque, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
+import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..config import AppConfig
+from ..io.lod import EnvelopeProvider, LodPyramid
 from ..io.sources import SignalSource
 from ..io.tacho import RpmProfile, constant_rpm_profile, load_rpm_csv
 from ..pipeline import BlockResult, DiagnosticPipeline
+from ..summary import BlockSummaryStore
 from .diagnostics import installed_log_path, log
+from .navigator import TimeNavigator
 from .panels import DiagnosisTextBox, HealthPanel, IndicatorTable, KinematicsPanel
 from .plots import EnvelopePlot, KurtogramPlot, OrderSpectrumPlot, TimeWaveformPlot, TrendPlot
-from .workers import AnalysisWorker, LoaderWorker
+from .workers import AnalysisWorker, LoaderWorker, PreviewWorker
 
 __all__ = ["MainWindow", "run_app"]
 
@@ -57,7 +72,9 @@ QSlider::handle:horizontal { background:#4aa3ff; width:12px; margin:-5px 0;
 class MainWindow(QtWidgets.QMainWindow):
     """Titreşim analizi ve dişli kutusu arıza teşhis uygulaması."""
 
-    MAX_CACHED_RESULTS = 240        # halka tampon: bellek sabit kalır
+    # İmleç sürüklenirken her piksel için blok hesaplanmaz; sürükleme
+    # durduktan bu kadar sonra tek bir hesap yapılır.
+    PREVIEW_DEBOUNCE_MS = 180
 
     def __init__(self, config: Optional[AppConfig] = None):
         super().__init__()
@@ -65,9 +82,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.source: Optional[SignalSource] = None
         self.profile: Optional[RpmProfile] = None
         self.pipeline: Optional[DiagnosticPipeline] = None
-        self.results: Deque[BlockResult] = deque(maxlen=self.MAX_CACHED_RESULTS)
+        self.lod: Optional[LodPyramid] = None
+        self.envelope: Optional[EnvelopeProvider] = None
+
+        # Bloklardan yalnızca SKALER indeksler biriktirilir (bkz. summary.py).
+        self.summaries = BlockSummaryStore()
+        # Ekranda gösterilen TEK ağır sonuç; imleç taşınınca yenisiyle değişir.
+        self._current: Optional[BlockResult] = None
+
         self._thread: Optional[QtCore.QThread] = None
         self._worker: Optional[QtCore.QObject] = None
+        self._preview_worker: Optional[PreviewWorker] = None
+        self._pending_preview: Optional[int] = None
         # Çalışan iş parçacıkları ve işçileri: PYTHON REFERANSI BURADA TUTULUR.
         # moveToThread() sahiplik oluşturmaz; referans tutulmazsa çöp toplayıcı
         # işçiyi thread çalışırken silebilir -> serbest bırakılmış belleğe
@@ -76,16 +102,16 @@ class MainWindow(QtWidgets.QMainWindow):
         # Duraklatma durumu: durdurulduğunda sıradaki blok indeksi burada
         # tutulur; "Devam Et" analizi baştan başlatmak yerine buradan sürdürür.
         self._paused_at: Optional[int] = None
-        # Çizim kısıtlaması: her blok yeniden çizilirse çizim maliyeti analiz
-        # maliyetini aşar (ölçüm: 155 ms çizim / 139 ms analiz). Sonuçların
-        # HEPSİ biriktirilir, yalnızca EKRAN tazelemesi sınırlanır.
+        # Trend/durum tazelemesi kısıtlaması: her blokta yeniden çizmek analiz
+        # maliyetini aşar. Sonuçların HEPSİ biriktirilir, yalnızca EKRAN
+        # tazelemesi sınırlanır.
         self._last_draw_ms = 0.0
         self._draw_interval_ms = 200.0
-        self._pending_result: Optional[BlockResult] = None
         self._trend_keys = ("fm4", "fm0", "slf", "na4_star")
+        self._range: Tuple[float, float] = (0.0, 0.0)
 
         self.setWindowTitle("VibroDiag - Dişli Kutusu Titreşim Teşhisi")
-        self.resize(1680, 960)
+        self.resize(1680, 1020)
         self.setStyleSheet(DARK_QSS)
         self._build_ui()
         self._update_actions()
@@ -106,7 +132,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_run.clicked.connect(self.on_run)
         self.btn_restart = QtWidgets.QPushButton("Baştan Başlat")
         self.btn_restart.setToolTip("Trend ve NA4* temel çizgilerini sıfırlayıp "
-                                    "ilk bloktan yeniden başlar")
+                                    "aralığın ilk bloğundan yeniden başlar")
         self.btn_restart.clicked.connect(self.on_restart)
         self.btn_stop = QtWidgets.QPushButton("Duraklat")
         self.btn_stop.setToolTip("Analizi duraklatır; 'Devam Et' ile kaldığı "
@@ -143,6 +169,51 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self.chk_sidebands)
         tb.addWidget(self.chk_log)
 
+        # --- üst: tüm kaydın zaman alanı + aralık seçimi + imleç ---
+        self.navigator = TimeNavigator()
+        self.navigator.rangeChanged.connect(self.on_range_changed)
+        self.navigator.rangeDragged.connect(self.on_range_dragged)
+        self.navigator.cursorMoved.connect(self.on_cursor_moved)
+
+        self.btn_range_all = QtWidgets.QPushButton("Tüm Kayıt")
+        self.btn_range_all.setToolTip("Analiz aralığını kaydın tamamı yapar")
+        self.btn_range_all.clicked.connect(self.on_select_all)
+        self.btn_range_view = QtWidgets.QPushButton("Görüneni Seç")
+        self.btn_range_view.setToolTip("Gezinti grafiğinde görünen pencereyi "
+                                       "analiz aralığı yapar")
+        self.btn_range_view.clicked.connect(self.on_select_visible)
+        self.btn_prev = QtWidgets.QPushButton("◀")
+        self.btn_prev.setToolTip("İmleci bir önceki bloğa taşır")
+        self.btn_prev.setFixedWidth(38)
+        self.btn_prev.clicked.connect(lambda: self.step_block(-1))
+        self.btn_next = QtWidgets.QPushButton("▶")
+        self.btn_next.setToolTip("İmleci bir sonraki bloğa taşır")
+        self.btn_next.setFixedWidth(38)
+        self.btn_next.clicked.connect(lambda: self.step_block(+1))
+
+        self.lbl_range = QtWidgets.QLabel("Analiz aralığı: —")
+        self.lbl_range.setMinimumWidth(300)
+        self.lbl_block = QtWidgets.QLabel("Blok: —")
+        self.lbl_block.setMinimumWidth(340)
+
+        bar = QtWidgets.QWidget()
+        bl = QtWidgets.QHBoxLayout(bar)
+        bl.setContentsMargins(8, 2, 8, 2)
+        bl.addWidget(self.btn_range_all)
+        bl.addWidget(self.btn_range_view)
+        bl.addWidget(self.lbl_range)
+        bl.addStretch(1)
+        bl.addWidget(self.btn_prev)
+        bl.addWidget(self.btn_next)
+        bl.addWidget(self.lbl_block)
+
+        top = QtWidgets.QWidget()
+        tl = QtWidgets.QVBoxLayout(top)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(2)
+        tl.addWidget(self.navigator)
+        tl.addWidget(bar)
+
         # --- grafikler ---
         self.plot_wave = TimeWaveformPlot()
         self.plot_order = OrderSpectrumPlot()
@@ -171,8 +242,8 @@ class MainWindow(QtWidgets.QMainWindow):
         rl.setContentsMargins(4, 4, 4, 4)
         rl.addWidget(self.health)
         box_ci = QtWidgets.QGroupBox("Sağlık İndeksleri (dişli bazında)")
-        bl = QtWidgets.QVBoxLayout(box_ci)
-        bl.addWidget(self.table)
+        bl2 = QtWidgets.QVBoxLayout(box_ci)
+        bl2.addWidget(self.table)
         rl.addWidget(box_ci)
         box_dx = QtWidgets.QGroupBox("Teşhis / Çıkarım")
         dl = QtWidgets.QVBoxLayout(box_dx)
@@ -188,35 +259,18 @@ class MainWindow(QtWidgets.QMainWindow):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
 
-        # --- blok gezinme ---
-        nav = QtWidgets.QWidget()
-        nl = QtWidgets.QHBoxLayout(nav)
-        nl.setContentsMargins(8, 2, 8, 2)
-        self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.slider.setEnabled(False)
-        self.slider.valueChanged.connect(self.on_slider)
-        self.lbl_block = QtWidgets.QLabel("Blok: —")
-        self.lbl_block.setMinimumWidth(320)
-        self.chk_follow = QtWidgets.QCheckBox("Canlı takip")
-        self.chk_follow.setChecked(True)
-        self.chk_follow.setToolTip(
-            "Açık: ekran son analiz edilen bloğu gösterir (saniyede en çok 5 kez "
-            "tazelenir; sonuçların tamamı yine de biriktirilir).\n"
-            "Kapalı: ekran o anki blokta DONDURULUR, analiz arka planda sürer. "
-            "Kaydırıcı ile geçmiş bloklara bakabilirsiniz."
-        )
-        self.chk_follow.toggled.connect(self.on_follow_toggled)
-        nl.addWidget(QtWidgets.QLabel("Blok:"))
-        nl.addWidget(self.slider, 1)
-        nl.addWidget(self.lbl_block)
-        nl.addWidget(self.chk_follow)
-
         central = QtWidgets.QWidget()
         cl = QtWidgets.QVBoxLayout(central)
         cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(top)
         cl.addWidget(splitter, 1)
-        cl.addWidget(nav)
         self.setCentralWidget(central)
+
+        # imleç sürüklenirken tek bir hesap yapılması için geciktirme
+        self._preview_timer = QtCore.QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(self.PREVIEW_DEBOUNCE_MS)
+        self._preview_timer.timeout.connect(self._fire_preview)
 
         self.progress = QtWidgets.QProgressBar()
         self.progress.setMaximumWidth(220)
@@ -299,6 +353,7 @@ class MainWindow(QtWidgets.QMainWindow):
         worker = LoaderWorker(path, self.config, usecols=usecols,
                               sample_rate=sample_rate)
         worker.progress.connect(self._on_load_progress)
+        worker.lod_ready.connect(self.on_lod_ready)
         worker.loaded.connect(self.on_data_loaded)
         worker.failed.connect(self.on_error)
         worker.finished.connect(self._on_loader_finished)
@@ -314,20 +369,56 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(message)
 
     @QtCore.Slot(object)
+    def on_lod_ready(self, lod: Optional[LodPyramid]) -> None:
+        """Zaman ekseni piramidi hazır (`loaded` sinyalinden hemen önce gelir)."""
+        if self.lod is not None and self.lod is not lod:
+            self.lod.close()
+        self.lod = lod
+
+    @QtCore.Slot(object)
     def on_data_loaded(self, source: SignalSource) -> None:
+        old = self.source
         self.source = source
         self._paused_at = None          # yeni veri -> sürdürülecek analiz yok
         self.pipeline = None
+        self._current = None
+        self.summaries.clear()
+        self.plot_trend.clear_series()
+        # Eski memmap yalnızca onu okuyabilecek bir iş kalmadıysa kapatılır;
+        # aksi halde serbest bırakılmış belleğe okuma yapılır.
+        if (old is not None and old is not source
+                and self._worker is None and self._preview_worker is None):
+            old.close()
+
         self.cmb_channel.blockSignals(True)
         self.cmb_channel.clear()
         self.cmb_channel.addItems(list(source.channel_names))
         self.cmb_channel.blockSignals(False)
+
+        # gezinti grafiği: piramit varsa ondan, yoksa ham veriden okur
+        self.envelope = EnvelopeProvider(source, self.lod)
+        self.navigator.set_provider(self.envelope, self.cmb_channel.currentText() or 0)
+        self._range = (0.0, float(source.duration))
+
         size_gb = source.n_samples * source.n_channels * 4 / 1e9
+        pyramid = "piramit hazır" if self.lod is not None else "piramit yok (ham okuma)"
         self.statusBar().showMessage(
             f"Yüklendi: {source.n_samples:,} örnek/kanal, {source.duration:.1f} s, "
-            f"{source.sample_rate:.0f} Hz, ~{size_gb:.2f} GB (bellek eşlemeli)"
+            f"{source.sample_rate:.0f} Hz, ~{size_gb:.2f} GB (bellek eşlemeli, {pyramid})"
         )
+        self._update_range_label()
         self._update_actions()
+        self._show_initial_block()
+
+    def _show_initial_block(self) -> None:
+        """Veri ve devir profili hazırsa imlecin durduğu bloğu hemen gösterir.
+
+        Canlı takip kaldırıldığı için paneller "akan" bir görüntüyle dolmaz;
+        ilk bloğun ekrana gelmesi bu çağrıya bağlıdır.
+        """
+        if self.source is None or self.profile is None or self._current is not None:
+            return
+        self.on_cursor_moved(self.navigator.cursor_time())
 
     @QtCore.Slot()
     def on_load_rpm(self) -> None:
@@ -342,12 +433,15 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:                       # noqa: BLE001
             self.on_error(str(exc))
             return
+        self.pipeline = None
         self.statusBar().showMessage(
             f"Devir profili: {self.profile.mean_rpm:.0f} d/dk ortalama "
             f"({self.profile.rpm.min():.0f}-{self.profile.rpm.max():.0f}), "
             f"{self.profile.total_revs:.0f} tur"
         )
+        self._update_range_label()
         self._update_actions()
+        self._show_initial_block()
 
     @QtCore.Slot()
     def on_constant_rpm(self) -> None:
@@ -360,63 +454,198 @@ class MainWindow(QtWidgets.QMainWindow):
         if not ok:
             return
         self.profile = constant_rpm_profile(rpm, self.source.duration)
+        self.pipeline = None
         self.statusBar().showMessage(f"Sabit devir profili: {rpm:.0f} d/dk")
+        self._update_range_label()
         self._update_actions()
+        self._show_initial_block()
+
+    # --------------------------------------------------------- analiz aralığı
+    @QtCore.Slot(float, float)
+    def on_range_dragged(self, t0: float, t1: float) -> None:
+        """Sürükleme sırasında yalnızca etiket güncellenir (hesap yapılmaz)."""
+        self.lbl_range.setText(f"Analiz aralığı: {t0:.2f} – {t1:.2f} s  (…)")
+
+    @QtCore.Slot(float, float)
+    def on_range_changed(self, t0: float, t1: float) -> None:
+        """Aralık kesinleşti: blok planı yeniden kurulur, birikim sıfırlanır."""
+        if abs(t0 - self._range[0]) < 1e-9 and abs(t1 - self._range[1]) < 1e-9:
+            return
+        self._range = (float(t0), float(t1))
+        if self._worker is not None:
+            self._worker.stop()
+            self.statusBar().showMessage("Aralık değişti: tarama durduruluyor.")
+        self.pipeline = None
+        self._paused_at = None
+        self.summaries.clear()
+        self.plot_trend.clear_series()
+        self._update_range_label()
+        self._update_actions()
+        # imleç aralığın dışında kaldıysa içeri çekilir
+        t = self.navigator.cursor_time()
+        if not (t0 <= t <= t1):
+            self.navigator.set_cursor(t0)
+        else:
+            self.on_cursor_moved(t)
+
+    @QtCore.Slot()
+    def on_select_all(self) -> None:
+        self.navigator.select_all()
+
+    @QtCore.Slot()
+    def on_select_visible(self) -> None:
+        self.navigator.select_visible()
+
+    def _ensure_pipeline(self) -> Optional[DiagnosticPipeline]:
+        """Seçili aralık için hattı (gerekiyorsa) kurar."""
+        if self.pipeline is not None:
+            return self.pipeline
+        if self.source is None or self.profile is None:
+            return None
+        t0, t1 = self._range
+        if t1 <= t0:
+            t0, t1 = 0.0, float(self.source.duration)
+        try:
+            self.pipeline = DiagnosticPipeline(
+                self.source, self.profile, self.config,
+                primary_channel=self.cmb_channel.currentText() or None,
+                t_start=t0, t_end=t1,
+            )
+        except Exception as exc:                       # noqa: BLE001
+            self.on_error(str(exc))
+            return None
+        return self.pipeline
+
+    def _update_range_label(self) -> None:
+        t0, t1 = self._range
+        if self.source is None:
+            self.lbl_range.setText("Analiz aralığı: —")
+            return
+        pipe = self._ensure_pipeline()
+        if pipe is None:
+            self.lbl_range.setText(
+                f"Analiz aralığı: {t0:.2f} – {t1:.2f} s  (devir profili bekleniyor)")
+            return
+        done = len(self.summaries)
+        suffix = f", {done} analiz edildi" if done else ""
+        self.lbl_range.setText(
+            f"Analiz aralığı: {t0:.2f} – {t1:.2f} s  "
+            f"({pipe.n_blocks} blok{suffix})"
+        )
+
+    # ---------------------------------------------------------------- imleç
+    @QtCore.Slot(float)
+    def on_cursor_moved(self, t: float) -> None:
+        """İmleç taşındı: ilgili blok belirlenir, hesabı geciktirmeli yapılır."""
+        pipe = self._ensure_pipeline()
+        if pipe is None or not pipe.blocks:
+            self.navigator.set_block_band(None, None)
+            return
+        index = pipe.block_at_time(t)
+        if index is None:
+            return
+        block = pipe.blocks[index]
+        self.navigator.set_block_band(block.t0, block.t1)
+        self._update_block_label(index)
+        self._pending_preview = index
+        self._preview_timer.start()
+
+    def step_block(self, delta: int) -> None:
+        """İmleci komşu bloğun ortasına taşır."""
+        pipe = self._ensure_pipeline()
+        if pipe is None or not pipe.blocks:
+            return
+        current = pipe.block_at_time(self.navigator.cursor_time()) or 0
+        index = int(min(max(current + int(delta), 0), pipe.n_blocks - 1))
+        block = pipe.blocks[index]
+        self.navigator.set_cursor(0.5 * (block.t0 + block.t1))
+
+    @QtCore.Slot()
+    def _fire_preview(self) -> None:
+        """Bekleyen imleç isteğini uygun iş parçacığına yönlendirir."""
+        index = self._pending_preview
+        if index is None:
+            return
+        pipe = self.pipeline
+        if pipe is None or not (0 <= index < pipe.n_blocks):
+            return
+        if self._worker is not None:
+            # Tarama sürüyor: istek AYNI iş parçacığında karşılanır, böylece
+            # tek hat iki yerden birden kullanılmaz.
+            self._worker.request_preview(index)
+            self._pending_preview = None
+            return
+        if self._preview_worker is not None:
+            self._preview_timer.start()          # önceki hesap bitince tekrar dene
+            return
+        self._pending_preview = None
+        worker = PreviewWorker(pipe, index)
+        worker.result.connect(self.on_preview_ready)
+        worker.failed.connect(self.on_error)
+        worker.finished.connect(self._on_preview_finished)
+        self._preview_worker = worker
+        self._start_job(worker)
+
+    @QtCore.Slot()
+    def _on_preview_finished(self) -> None:
+        self._preview_worker = None
+        if self._pending_preview is not None:
+            self._preview_timer.start()
+
+    @QtCore.Slot(object)
+    def on_preview_ready(self, res: BlockResult) -> None:
+        """İmlecin bulunduğu blok hesaplandı: paneller bu bloğu gösterir."""
+        self._current = res
+        self._show_result(res)
 
     # ------------------------------------------------------------- analiz
     @QtCore.Slot()
     def on_run(self) -> None:
-        """Analizi başlatır; duraklatılmışsa kaldığı yerden sürdürür."""
+        """Seçili aralığı taramaya başlar; duraklatılmışsa kaldığı yerden sürer."""
         if self.source is None or self.profile is None:
             self.on_error("Veri ve devir profili gerekli.")
             return
+        pipe = self._ensure_pipeline()
+        if pipe is None:
+            return
+        if pipe.n_blocks == 0:
+            self.on_error("Analiz edilecek blok yok: seçilen aralık çok kısa "
+                          "veya devir çok düşük.")
+            return
 
-        resuming = (self.pipeline is not None
-                    and self._paused_at is not None
-                    and 0 < self._paused_at < self.pipeline.n_blocks)
-
-        if not resuming:
-            try:
-                self.pipeline = DiagnosticPipeline(
-                    self.source, self.profile, self.config,
-                    primary_channel=self.cmb_channel.currentText() or None,
-                )
-            except Exception as exc:                   # noqa: BLE001
-                self.on_error(str(exc))
-                return
-            if self.pipeline.n_blocks == 0:
-                self.on_error("Analiz edilecek blok yok: kayıt çok kısa veya "
-                              "devir çok düşük.")
-                return
-            self.results.clear()
+        resuming = self._paused_at is not None and 0 < self._paused_at < pipe.n_blocks
+        if resuming:
+            start = int(self._paused_at)
+        else:
+            self.summaries.clear()
             self._paused_at = None
             self.plot_trend.clear_series()
+            pipe.reset_state()
             start = 0
-        else:
-            start = int(self._paused_at)
 
-        self.slider.setRange(0, max(0, self.pipeline.n_blocks - 1))
         self.progress.setVisible(True)
-        self.progress.setRange(0, self.pipeline.n_blocks - start)
+        self.progress.setRange(0, max(1, pipe.n_blocks - start))
         self.progress.setValue(0)
         self._last_draw_ms = 0.0
 
-        worker = AnalysisWorker(self.pipeline, start_index=start)
+        worker = AnalysisWorker(pipe, start_index=start)
         worker.result.connect(self.on_result)
+        worker.preview.connect(self.on_preview_ready)
         worker.progress.connect(self._on_analysis_progress)
         worker.failed.connect(self.on_error)
         worker.finished.connect(self.on_analysis_finished)
         self._worker = worker
         self._thread = self._start_job(worker)
         self._update_actions(running=True)
-        log.info("Analiz %s: blok %d/%d, kanal %s",
+        log.info("Analiz %s: blok %d/%d, kanal %s, aralık %.2f-%.2f s",
                  "sürdürülüyor" if resuming else "başladı",
-                 start, self.pipeline.n_blocks, self.pipeline.primary_channel)
+                 start, pipe.n_blocks, pipe.primary_channel, *self._range)
         self.statusBar().showMessage(
-            (f"Kaldığı yerden sürdürülüyor: blok {start}/{self.pipeline.n_blocks}"
+            (f"Kaldığı yerden sürdürülüyor: blok {start}/{pipe.n_blocks}"
              if resuming else
-             f"Analiz başladı: {self.pipeline.n_blocks} blok, "
-             f"birincil kanal {self.pipeline.primary_channel}")
+             f"Analiz başladı: {pipe.n_blocks} blok "
+             f"({self._range[0]:.2f}–{self._range[1]:.2f} s), "
+             f"birincil kanal {pipe.primary_channel}")
         )
 
     @QtCore.Slot(int, int)
@@ -425,10 +654,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def on_restart(self) -> None:
-        """Duraklatma durumunu atıp analizi ilk bloktan başlatır."""
+        """Duraklatma durumunu atıp aralığın ilk bloğundan başlatır."""
         self._paused_at = None
-        self.pipeline = None
-        self.results.clear()
+        self.summaries.clear()
+        if self.pipeline is not None:
+            self.pipeline.reset_state()
         self.on_run()
 
     @QtCore.Slot()
@@ -442,14 +672,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.setVisible(False)
         self._thread = None
         self._worker = None
-        self.slider.setEnabled(bool(self.results))
+        self._update_trend_plot()
 
-        # kısıtlama yüzünden çizilmemiş son bloğu mutlaka göster
-        if self._pending_result is not None:
-            self._show_result(self._pending_result)
-            self._pending_result = None
-
-        last = self.results[-1].index if self.results else -1
+        last = int(self.summaries.last("block")) if self.summaries else -1
         total = self.pipeline.n_blocks if self.pipeline else 0
         if 0 <= last + 1 < total:
             self._paused_at = last + 1
@@ -457,63 +682,34 @@ class MainWindow(QtWidgets.QMainWindow):
                    f"'Devam Et' ile kaldığı yerden sürdürebilirsiniz.")
         else:
             self._paused_at = None
-            msg = (f"Analiz tamamlandı: {total} blok. Gösterimde son "
-                   f"{len(self.results)} blok tutuluyor.")
+            msg = (f"Analiz tamamlandı: {total} blok "
+                   f"({self._range[0]:.2f}–{self._range[1]:.2f} s). "
+                   f"İmleci taşıyarak herhangi bir bloğu inceleyebilirsiniz.")
+        self._update_range_label()
         self._update_actions(running=False)
         log.info(msg)
         self.statusBar().showMessage(msg)
+        # tarama bitti: imlecin bulunduğu blok yoksa ilkini göster
+        if self._current is None and self.pipeline is not None and self.pipeline.blocks:
+            self.on_cursor_moved(self.navigator.cursor_time())
 
     @QtCore.Slot(object)
     def on_result(self, res: BlockResult) -> None:
-        """Yeni blok sonucu: her zaman biriktirilir, ekran kısıtlı tazelenir."""
-        self.results.append(res)
-        if not self.slider.isEnabled():
-            self.slider.setEnabled(True)
-        if not self.chk_follow.isChecked():
-            # ekran donduruldu: sonuç yine de bellekte, kaydırıcıyla görülebilir
-            self.statusBar().showMessage(
-                f"Analiz sürüyor: blok {res.index + 1}/"
-                f"{self.pipeline.n_blocks if self.pipeline else '?'} "
-                f"(ekran dondurulmuş durumda)"
-            )
-            return
+        """Tarama sonucu: yalnızca SKALER özet saklanır, ağır diziler bırakılır.
 
-        self._pending_result = res
+        Ekrandaki paneller buradan güncellenmez; onlar imlecin bulunduğu bloğu
+        gösterir. Bu sayede uzun kayıtlarda bellek blok sayısıyla değil, tek
+        bir blok sonucuyla sınırlı kalır.
+        """
+        self.summaries.append(res)
         now = time.monotonic() * 1000.0
         if now - self._last_draw_ms < self._draw_interval_ms:
-            return                       # çizimi atla; sonuç kaybolmuyor
+            return                       # yalnızca EKRAN tazelemesi kısıtlanır
         self._last_draw_ms = now
-        self.slider.blockSignals(True)
-        self.slider.setValue(res.index)
-        self.slider.blockSignals(False)
-        self._show_result(res)
-        self._pending_result = None
+        self._update_trend_plot()
+        self._update_range_label()
 
-    @QtCore.Slot(int)
-    def on_slider(self, value: int) -> None:
-        """Kullanıcı bloklar arasında gezindi: canlı takip kendiliğinden kapanır."""
-        if self.chk_follow.isChecked():
-            self.chk_follow.setChecked(False)      # gezinme = donduruldu
-        for res in self.results:
-            if res.index == value:
-                self._show_result(res)
-                return
-        cached = [r.index for r in self.results]
-        if cached:
-            self.statusBar().showMessage(
-                f"Blok {value} artık bellekte değil (gösterimde {min(cached)}–"
-                f"{max(cached)} arası son {self.MAX_CACHED_RESULTS} blok tutulur)."
-            )
-
-    @QtCore.Slot(bool)
-    def on_follow_toggled(self, checked: bool) -> None:
-        if checked and self.results:
-            self._last_draw_ms = 0.0
-            self._show_result(self.results[-1])
-        elif self.results:
-            self._update_block_label(self.results[-1] if not self.results
-                                     else self._displayed_result())
-
+    # ---------------------------------------------------------- görünüm ayarı
     @QtCore.Slot(str)
     def on_channel_changed(self, name: str) -> None:
         # birincil kanal analizi baştan gerektirir; duraklatma geçersizleşir
@@ -523,8 +719,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_actions()
             self.statusBar().showMessage(
                 "Kanal değişti: analiz baştan başlatılmalı.")
-        if self.results:
-            self._refresh_view()
+        if name:
+            self.navigator.set_channel(name)
+        self._refresh_view()
 
     @QtCore.Slot(bool)
     def on_sidebands_toggled(self, checked: bool) -> None:
@@ -538,14 +735,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_view()
 
     def _refresh_view(self) -> None:
-        if not self.results:
-            return
-        idx = self.slider.value()
-        for res in self.results:
-            if res.index == idx:
-                self._show_result(res)
-                return
-        self._show_result(self.results[-1])
+        """Ekrandaki bloğu yeniden çizer (yeni hesap yapmaz)."""
+        if self._current is not None:
+            self._show_result(self._current)
 
     # ------------------------------------------------------------ gösterim
     def _show_result(self, res: BlockResult) -> None:
@@ -561,8 +753,7 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:                                   # noqa: BLE001
             log.exception("Blok %s gösterilemedi", res.index)
             self.statusBar().showMessage(
-                f"Blok {res.index} çizilemedi (ayrıntı log dosyasında). "
-                f"Analiz sürüyor."
+                f"Blok {res.index} çizilemedi (ayrıntı log dosyasında)."
             )
 
     def _show_result_unsafe(self, res: BlockResult) -> None:
@@ -593,8 +784,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plot_env.update_data(res.envelope, shaft_orders)
 
         # 5) teşhis panosu
+        total = self.pipeline.n_blocks if self.pipeline else 0
         if res.report is not None:
-            extra = (f"Blok {res.index + 1}/{self.pipeline.n_blocks if self.pipeline else '?'}"
+            extra = (f"Blok {res.index + 1}/{total}"
                      f" | t = {res.block.t0:.2f}-{res.block.t1:.2f} s"
                      f" | {res.mean_rpm:.0f} d/dk"
                      f" | {res.elapsed_ms:.0f} ms")
@@ -606,70 +798,71 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         self.table.update_indicators(res.indicators)
         self.kinematics.update_state(res.kinematics)
-        self._displayed_index = res.index
-        self._update_block_label(res)
+        self._update_block_label(res.index)
         self._update_trend_plot()
 
-    def _displayed_result(self) -> Optional[BlockResult]:
-        """Ekranda hâlen gösterilen blok sonucu."""
-        idx = getattr(self, "_displayed_index", None)
-        if idx is None:
-            return self.results[-1] if self.results else None
-        for res in self.results:
-            if res.index == idx:
-                return res
-        return self.results[-1] if self.results else None
-
-    def _update_block_label(self, res: Optional[BlockResult]) -> None:
-        """Gösterilen bloğun HANGİ ANA ait olduğunu açıkça yazar.
+    def _update_block_label(self, index: Optional[int]) -> None:
+        """İmlecin üzerinde olduğu bloğu yazar.
 
         Renk, stil sayfası (setStyleSheet) yerine metnin içine gömülür:
         setStyleSheet her çağrıldığında widget'ı yeniden "polish" ettiği için,
         her blokta çağrılması ÖZYİNELEMELİ YENİDEN ÇİZİM (recursive repaint)
         üretip arayüzü kilitliyordu.
         """
-        if res is None:
+        pipe = self.pipeline
+        if index is None or pipe is None or not (0 <= index < pipe.n_blocks):
             self.lbl_block.setText("Blok: —")
             return
-        frozen = self._worker is not None and not self.chk_follow.isChecked()
-        total = self.pipeline.n_blocks if self.pipeline else 0
-        body = (f"Blok {res.index + 1}/{total} &nbsp;|&nbsp; "
-                f"t = {res.block.t0:.2f} – {res.block.t1:.2f} s &nbsp;|&nbsp; "
-                f"{res.mean_rpm:.0f} d/dk &nbsp;|&nbsp; "
-                f"{'kararlı' if res.block.steady else 'değişken devir'}")
-        if frozen:
-            self.lbl_block.setText(
-                f"<span style='color:#f1c40f;'><b>DONDURULDU</b> ▸ {body}</span>")
-        else:
-            self.lbl_block.setText(f"<span style='color:#c8d0dc;'>{body}</span>")
+        block = pipe.blocks[index]
+        body = (f"Blok {index + 1}/{pipe.n_blocks} &nbsp;|&nbsp; "
+                f"t = {block.t0:.2f} – {block.t1:.2f} s &nbsp;|&nbsp; "
+                f"{block.mean_rpm:.0f} d/dk &nbsp;|&nbsp; "
+                f"{'kararlı' if block.steady else 'değişken devir'}")
+        pending = self._current is None or self._current.index != index
+        color = "#f1c40f" if pending else "#c8d0dc"
+        prefix = "⧗ " if pending else ""
+        self.lbl_block.setText(f"<span style='color:{color};'>{prefix}{body}</span>")
 
     def _update_trend_plot(self) -> None:
-        if not self.results:
+        """Trend eğrisini SKALER özet deposundan çizer (sonuç nesnesi tutulmaz)."""
+        store = self.summaries
+        if not store:
             return
-        colors = ["#ff6b81", "#4aa3ff", "#5dd6a0", "#ffd166"]
-        gear_keys = list(self.results[-1].indicators.keys())
+        gear_keys = store.gear_keys()
         if not gear_keys:
             return
         # trend grafiğinde FM4'ü en yüksek olan (en şüpheli) dişli gösterilir
-        key = gear_keys[0]
+        best_key, best_val = gear_keys[0], -float("inf")
         for gk in gear_keys:
-            vals = [r.indicators[gk].fm4 for r in self.results if gk in r.indicators]
-            if vals and max(vals) > max(
-                    [r.indicators[key].fm4 for r in self.results if key in r.indicators] or [0]):
-                key = gk
-        self.plot_trend.setTitle(
-            f"İndeks Trendi - {self.results[-1].indicators[key].gear_name}",
-            color="#dfe6f0", size="10pt",
-        )
+            col = store.column(f"{gk}.fm4")
+            if col is None or col.size == 0:
+                continue
+            val = float(np.nanmax(col)) if np.any(np.isfinite(col)) else -float("inf")
+            if val > best_val:
+                best_key, best_val = gk, val
+
+        name = self._gear_name(best_key)
+        self.plot_trend.setTitle(f"İndeks Trendi - {name}", color="#dfe6f0", size="10pt")
+        x = store.column("block")
+        colors = ["#ff6b81", "#4aa3ff", "#5dd6a0", "#ffd166"]
+        max_points = self.config.analysis.max_plot_points
         for i, metric in enumerate(self._trend_keys):
-            vals = [getattr(r.indicators[key], metric)
-                    for r in self.results if key in r.indicators]
-            self.plot_trend.update_series(metric.upper(), vals, colors[i % len(colors)])
+            col = store.column(f"{best_key}.{metric}")
+            if col is None:
+                continue
+            xs, ys = _thin(x, col, max_points)
+            self.plot_trend.update_series(metric.upper(), ys, colors[i % len(colors)], x=xs)
+
+    def _gear_name(self, key: str) -> str:
+        for gear in self.config.gearbox.gears:
+            if gear.key == key:
+                return gear.name
+        return key
 
     # ------------------------------------------------------------- dışa aktar
     @QtCore.Slot()
     def on_export(self) -> None:
-        if not self.results:
+        if not self.summaries:
             self.on_error("Dışa aktarılacak sonuç yok.")
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -679,13 +872,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if not path:
             return
         import csv
-        rows = [r.indicator_row() for r in self.results]
-        keys = sorted({k for r in rows for k in r})
+        keys = self.summaries.columns
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, fieldnames=keys)
             w.writeheader()
-            w.writerows(rows)
-        self.statusBar().showMessage(f"CSV yazıldı: {path} ({len(rows)} blok)")
+            w.writerows(self.summaries.rows(keys))
+        self.statusBar().showMessage(
+            f"CSV yazıldı: {path} ({len(self.summaries)} blok)")
 
     # ------------------------------------------------------------- yardımcı
     @QtCore.Slot(str)
@@ -713,17 +906,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_data.setEnabled(not running)
         self.btn_rpm.setEnabled(not running)
         self.btn_const_rpm.setEnabled(has_data and not running)
-        self.btn_export.setEnabled(bool(self.results) and not running)
-        self._update_block_label(self._displayed_result())
+        self.btn_export.setEnabled(bool(self.summaries) and not running)
+        for btn in (self.btn_range_all, self.btn_range_view,
+                    self.btn_prev, self.btn_next):
+            btn.setEnabled(ready)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Kapanışta çalışan iş parçacıklarını düzgünce durdurur.
 
-        Kaynak (memmap) YALNIZCA tüm iş parçacıkları gerçekten bittikten sonra
-        kapatılır: analiz sürerken eşleme kaldırılırsa okuma serbest bırakılmış
-        belleğe düşer ve uygulama erişim ihlaliyle çöker.
+        Kaynak (memmap) ve piramit YALNIZCA tüm iş parçacıkları gerçekten
+        bittikten sonra kapatılır: analiz sürerken eşleme kaldırılırsa okuma
+        serbest bırakılmış belleğe düşer ve uygulama erişim ihlaliyle çöker.
         """
         log.info("Kapatma isteği: %d aktif iş", len(self._jobs))
+        self._preview_timer.stop()
         for _thread, worker in list(self._jobs):
             stop = getattr(worker, "stop", None)
             if callable(stop):
@@ -734,9 +930,23 @@ class MainWindow(QtWidgets.QMainWindow):
             if not thread.wait(5000):
                 all_stopped = False
                 log.warning("İş parçacığı süresinde durmadı; kaynak açık bırakılıyor")
-        if self.source is not None and all_stopped:
-            self.source.close()
+        if all_stopped:
+            if self.envelope is not None:
+                self.envelope.close()          # piramit memmap'ini kapatır
+                self.envelope = None
+                self.lod = None
+            if self.source is not None:
+                self.source.close()
         super().closeEvent(event)
+
+
+def _thin(x, y, max_points: int):
+    """Trend eğrisini çizim için seyreltir (uzun taramalarda nokta patlaması)."""
+    n = int(y.size)
+    if n <= max_points or max_points < 2:
+        return x[:n], y
+    step = int(np.ceil(n / max_points))
+    return x[:n:step], y[::step]
 
 
 def run_app(
@@ -762,6 +972,7 @@ def run_app(
     cfg = win.config
     if data:
         from ..io.ingest import ensure_binary
+        from ..io.lod import ensure_lod
         from ..io.sources import open_source
         p = Path(data)
         if p.suffix.lower() in (".csv", ".txt", ".tsv"):
@@ -769,6 +980,7 @@ def run_app(
                                 channel_names=cfg.acquisition.channels)
         else:
             src = open_source(p, cfg.acquisition.sample_rate, cfg.acquisition.channels)
+        win.on_lod_ready(ensure_lod(src, cfg.cache_dir))
         win.on_data_loaded(src)
     if rpm:
         win.profile = load_rpm_csv(rpm)
@@ -776,7 +988,9 @@ def run_app(
     elif constant_rpm and win.source is not None:
         win.profile = constant_rpm_profile(constant_rpm, win.source.duration)
         log.info("Sabit devir: %s d/dk", constant_rpm)
+    win._update_range_label()
     win._update_actions()
+    win._show_initial_block()
 
     win.show()
     try:
