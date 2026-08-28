@@ -14,7 +14,8 @@ import numpy as np
 
 from .order_tracking import ResampledBlock
 
-__all__ = ["OrderSpectrum", "order_spectrum", "minmax_decimate", "decimate_xy"]
+__all__ = ["OrderSpectrum", "order_spectrum", "FrequencySpectrum",
+           "frequency_spectrum", "minmax_decimate", "decimate_xy"]
 
 
 @dataclass
@@ -130,3 +131,70 @@ def decimate_xy(
     """x-y çiftini min/max yöntemiyle seyreltir."""
     idx, yv = minmax_decimate(y, max_points)
     return np.asarray(x)[idx], yv
+
+
+@dataclass
+class FrequencySpectrum:
+    """Hz tanım bölgesinde genlik spektrumu (ham zaman bloğundan).
+
+    Order spektrumundan FARKLI bir şey gösterir: order ekseni devirle birlikte
+    kayan bileşenleri sabitler, Hz ekseni ise sinyalin fiziksel frekans
+    içeriğini verir. Yapısal rezonanslar, şebeke/elektrik bileşenleri ve
+    devirle ölçeklenmeyen kaynaklar Hz ekseninde sabit durur; dişli
+    bileşenleri ise devirle kayar. İkisi birlikte bakıldığında hangi tepenin
+    dönüşle ilgili olduğu ayırt edilir.
+    """
+
+    freqs: np.ndarray             # Hz
+    amplitude: np.ndarray         # tepe genlik [g]
+    resolution: float             # Hz/bin
+    sample_rate: float
+    mean_rpm: float
+    channel: str = ""
+    power_correction: float = 1.0
+
+    def amplitude_at(self, freq: float, tol: float = 0.0) -> float:
+        if self.freqs.size == 0:
+            return 0.0
+        if tol <= 0:
+            tol = 1.5 * self.resolution
+        mask = np.abs(self.freqs - freq) <= tol
+        if not np.any(mask):
+            return 0.0
+        return float(self.amplitude[mask].max())
+
+    @property
+    def total_rms(self) -> float:
+        if self.amplitude.size < 2:
+            return 0.0
+        pc = max(self.power_correction, 1e-12)
+        return float(np.sqrt(np.sum(self.amplitude[1:] ** 2) / (2.0 * pc)))
+
+
+def frequency_spectrum(
+    x: np.ndarray,
+    sample_rate: float,
+    mean_rpm: float = 0.0,
+    max_freq: Optional[float] = None,
+    window: bool = True,
+    channel: str = "",
+) -> FrequencySpectrum:
+    """Ham zaman bloğunun tek yönlü genlik spektrumu."""
+    x = np.asarray(x, dtype=np.float64)
+    n = x.size
+    if n < 8:
+        return FrequencySpectrum(np.zeros(0), np.zeros(0), 0.0, sample_rate,
+                                 mean_rpm, channel)
+    w = np.hanning(n) if window else np.ones(n)
+    cg = w.mean()
+    pcorr = float(np.mean(w ** 2) / max(cg ** 2, 1e-24))
+    sp = np.abs(np.fft.rfft((x - x.mean()) * w)) * (2.0 / (n * max(cg, 1e-12)))
+    freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate)
+    if max_freq is not None:
+        keep = freqs <= max_freq
+        freqs, sp = freqs[keep], sp[keep]
+    return FrequencySpectrum(
+        freqs=freqs, amplitude=sp, resolution=float(sample_rate / n),
+        sample_rate=float(sample_rate), mean_rpm=float(mean_rpm),
+        channel=channel, power_correction=pcorr,
+    )

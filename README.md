@@ -280,43 +280,60 @@ Sentetik doğrulamada iki sistematik yanlış-alarm kaynağı bulundu ve gideril
 
 ## 7. Arayüz
 
+Arayüz iki sekmeye ayrılmıştır (hepsi tek pencereye sığmaz):
+
+**Sekme 1 — Genel Bakış**
+
 ![VibroDiag arayüzü](docs/arayuz.png)
 
-*Ara Mil dişlisinde (Z=31) lokal diş çatlağı senaryosu: indeks tablosunda
-FM4=17.71 ve NA4\*=20.61 kırmızı, teşhis kutusunda hatalı dişli adıyla
-raporlanıyor.*
-
 ```
-+---------------------------------------+--------------------------+
-| 1. Zaman/Açı dalga formu              | Sağlık skoru (renkli)    |
-|    (ham sinyal veya TSA)              | İndeks tablosu           |
-+---------------------------------------|  (yeşil/sarı/turuncu/    |
-| 2. Order spektrumu                    |   kırmızı hücreler)      |
-|    f_rot1/2/3, GMF1/GMF2 + yan bant   |                          |
-|    işaretçileri otomatik çizilir      | Teşhis / çıkarım metni   |
-+---------------------------------------|                          |
-| 3. Fast Kurtogram ısı haritası        | Kinematik frekanslar     |
-|    (maksimum SK noktası işaretli)     |                          |
-+---------------------------------------| İndeks trend grafiği     |
-| 4. Zarf spektrumu (order ekseninde)   |                          |
-+---------------------------------------+--------------------------+
-| Blok gezinme kaydırıcısı | canlı takip | ilerleme çubuğu          |
-+------------------------------------------------------------------+
++-------------------------------+-------------------------------+
+| 1. Zaman/Açı dalga formu      | 2. Order spektrumu            |
+|                               |    f_rot1/2/3, GMF + yan bant |
++-------------------------------+-------------------------------+
+| 3. Fast Kurtogram (ısı harit.)| 4. Zarf spektrumu (Hilbert)   |
++-------------------------------+-------------------------------+
 ```
 
-**Araç çubuğu seçenekleri**
+**Sekme 2 — Blok FFT'si ve Trend**
 
-* **Kanal** — order spektrumunun gösterileceği eksen (X/Y/Z).
-* **Dalga formu** — ham zaman sinyali ↔ TSA (açı serisi).
-* **Yan bant işaretçileri** — GMF çevresindeki f_rot aralıklı çizgiler.
-* **Log ölçek** — spektrum genliklerini logaritmik gösterir; küçük yan bantlar
-  ve yapısal rezonans belirginleşir:
+![Blok FFT'si](docs/arayuz_fft.png)
 
-![Logaritmik ölçek](docs/arayuz_log.png)
+İmlecin bulunduğu bloğun **frekans spektrumu (Hz)** ve indeks trendi. Order
+spektrumundan farkı: burada eksen fiziksel frekanstır, dolayısıyla **yapısal
+rezonanslar** ve devirle ölçeklenmeyen kaynaklar sabit kalır; dişli
+bileşenleri ise devir değiştikçe kayar. Yukarıdaki görüntüde 2200–2600 Hz
+civarındaki tümsek, diş çatlağı darbelerinin uyardığı yapı rezonansıdır.
 
-Order spektrumu açısal Nyquist'in %80'ine kadar hesaplanır; varsayılan görünüm
-kavrama bölgesine odaklanır, fare tekerleğiyle rezonans bölgesine kadar
-uzaklaştırılabilir.
+Sağ panel her iki sekmede de görünür: sağlık skoru, dişli bazlı indeks
+tablosu, teşhis metni ve anlık kinematik.
+
+### Hangi eksen kullanılıyor?
+
+Araç çubuğunda **iki ayrı** kanal seçimi vardır:
+
+| Seçim | Etkisi |
+|---|---|
+| **Analiz kanalı** | Dişli teşhisinin hesaplandığı eksen: TSA, FM0/FM4/M6A/M8A/NA4\*/SLF, kurtogram ve zarf spektrumu **yalnızca** bu kanaldan üretilir. Varsayılan: en darbeli radyal kanal otomatik seçilir. Değiştirilirse analiz baştan başlatılmalıdır. |
+| **Gösterim** | Yalnızca grafiklerde hangi eksenin çizileceğini belirler. **Teşhis sonucunu değiştirmez.** |
+
+**Şaft kuralları bu seçimden bağımsızdır.** Balanssızlık (R1) ve kaçıklık (R2),
+her zaman *tüm radyal eksenleri* (1x genliği en yüksek olanı seçerek) ve
+*eksenel ekseni* birlikte kullanır. Yani:
+
+* R1/R2 → 3 eksen birlikte
+* R3/R4/R5 (dişli kuralları) → yalnızca analiz kanalı
+* Teşhis metninin başlığında hangi kanalın kullanıldığı yazar.
+
+### Analiz aralığı
+
+Alt çubuktaki **Analiz aralığı** kutuları hangi blokların işleneceğini
+belirler; yanındaki etiket seçimin karşılığını saniye cinsinden gösterir
+(`11 / 39 blok • t = 14.23 – 31.19 s ⟵ daraltıldı`). Aralık daraltıldığında:
+
+* analiz **yalnızca** o blokları işler (tüm kayıt taranmaz),
+* blok imleci aralığın dışına çıkamaz — sınıra kenetlenir,
+* *Tümü* düğmesi aralığı tüm kayda döndürür.
 
 ### Analiz akışı: duraklat / devam et / dondur
 
@@ -337,6 +354,29 @@ işlemin ilerlemesidir, benzetim değildir.
   saniyede en çok 5 kez tazelenir. Ölçüm: çizim blok başına ~155 ms, analiz
   ~139 ms sürüyordu; her bloğu çizmek toplam süreyi neredeyse ikiye
   katlıyordu. Son blok her hâlükârda çizilir.
+
+### Order spektrumu ile zarf spektrumu genlikleri neden farklı?
+
+İkisi de order ekseninde çizilir ama **farklı büyüklükleri** gösterir:
+
+| | Order spektrumu | Zarf spektrumu |
+|---|---|---|
+| Girdi | Ham ivme sinyali (tüm bant) | Yalnızca kurtogramın seçtiği dar bant (ör. 3438–4062 Hz) |
+| Gösterdiği | Titreşimin kendi genliği [g] | O banttaki **genlik modülasyonunun** derinliği |
+| Tipik değer | GMF'de ~2 g | ~0.01 g |
+
+Zarf spektrumu, taşıyıcı (rezonans) bileşenin *zarfını* analiz eder; oradaki
+tepe "bu bandın genliği turda bir bu kadar salınıyor" demektir. Ayrıca zarfın
+DC bileşeni çıkarılır ve bandın dışındaki enerji hiç girmez. Bu yüzden mutlak
+değerler bir–iki mertebe küçüktür ve **iki grafiğin genlikleri doğrudan
+kıyaslanmaz**; zarf spektrumunda önemli olan tepelerin *konumu* (hangi şaftın
+dönüş frekansı) ve *birbirlerine göre* büyüklüğüdür.
+
+Aynı şekilde blok FFT'si (Hz) ile order spektrumu arasında da küçük genlik
+farkları görülür: order spektrumu açısal yeniden örneklenmiş sinyalden
+hesaplandığı için bileşenler tam bin merkezine oturur, Hz spektrumunda ise
+bileşen iki bin arasına düşerse Hann penceresinin *scalloping* kaybı
+genliği %15'e kadar düşürebilir.
 
 ---
 
@@ -452,7 +492,7 @@ vibrodiag/
 ## 10. Test
 
 ```bash
-python -m pytest tests -q                      # 157 test (Qt yoksa 131 geçer, 7 atlanır)
+python -m pytest tests -q                      # 168 test (Qt yoksa 134 geçer, 7 atlanır)
 python scripts/benchmark_large.py --size-gb 2  # bellek/hız kıyaslaması
 ```
 

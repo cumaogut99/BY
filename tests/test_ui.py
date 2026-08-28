@@ -523,3 +523,148 @@ def test_slider_navigation_turns_off_live_follow(qapp, sim_factory):
     assert not win.chk_follow.isChecked(), "gezinme canlı takibi kapatmadı"
     assert "Blok 2/" in win.lbl_block.text()
     win.close()
+
+
+# ------------------------------------------------- analiz aralığı seçimi
+def _prepare(win, source, profile):
+    win.on_data_loaded(source)
+    win.profile = profile
+    win._refresh_plan()
+    win._update_actions()
+
+
+def test_narrowing_the_range_limits_which_blocks_are_analysed(qapp, sim_factory):
+    """Aralık daraltılınca YALNIZCA seçilen bloklar analiz edilmeli."""
+    from PySide6 import QtCore
+    source, profile = sim_factory("range", (), 30.0)
+    win = MainWindow()
+    _prepare(win, source, profile)
+    total = len(win._plan)
+    assert total > 6, "test için yeterli blok yok"
+
+    win.spin_start.setValue(3)
+    win.spin_end.setValue(6)
+    assert win._range == (2, 5)
+
+    win.on_run()
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while win._worker is not None and timer.elapsed() < 180_000:
+        qapp.processEvents()
+
+    analysed = sorted(r.index for r in win.results)
+    assert analysed == [2, 3, 4, 5], f"aralık dışı blok işlendi: {analysed}"
+    assert len(analysed) < total
+    win.close()
+
+
+def test_cursor_cannot_leave_the_selected_range(qapp, sim_factory):
+    source, profile = sim_factory("clamp", (), 30.0)
+    win = MainWindow()
+    _prepare(win, source, profile)
+    win.spin_start.setValue(4)
+    win.spin_end.setValue(8)
+
+    assert win.slider.minimum() == 3 and win.slider.maximum() == 7
+    win.slider.setValue(0)                     # aralığın altına
+    assert win.slider.value() == 3
+    win.slider.setValue(99)                    # aralığın üstüne
+    assert win.slider.value() == 7
+    win.close()
+
+
+def test_range_all_button_restores_full_record(qapp, sim_factory):
+    source, profile = sim_factory("rangeall", (), 30.0)
+    win = MainWindow()
+    _prepare(win, source, profile)
+    total = len(win._plan)
+    win.spin_start.setValue(2)
+    win.spin_end.setValue(3)
+    assert win._effective_range() == (1, 2)
+    win.on_range_all()
+    assert win._range is None
+    assert win._effective_range() == (0, total - 1)
+    assert win.slider.maximum() == total - 1
+    win.close()
+
+
+def test_range_handles_inverted_input(qapp, sim_factory):
+    source, profile = sim_factory("inverted", (), 30.0)
+    win = MainWindow()
+    _prepare(win, source, profile)
+    win.spin_start.setValue(8)
+    win.spin_end.setValue(3)                   # bitiş < başlangıç
+    lo, hi = win._effective_range()
+    assert lo <= hi, "geçersiz aralık kabul edildi"
+    win.close()
+
+
+def test_range_is_clamped_when_plan_shrinks(qapp, sim_factory):
+    """Daha kısa bir kayda geçilirse eski aralık taşmamalı."""
+    long_source, long_profile = sim_factory("long", (), 40.0)
+    short_source, short_profile = sim_factory("short", (), 12.0)
+    win = MainWindow()
+    _prepare(win, long_source, long_profile)
+    win.spin_start.setValue(len(win._plan) - 2)
+    win.spin_end.setValue(len(win._plan))
+
+    _prepare(win, short_source, short_profile)
+    lo, hi = win._effective_range()
+    assert 0 <= lo <= hi < len(win._plan)
+    win.close()
+
+
+def test_range_label_reports_time_window(qapp, sim_factory):
+    source, profile = sim_factory("rangelabel", (), 30.0)
+    win = MainWindow()
+    _prepare(win, source, profile)
+    assert "blok" in win.lbl_range.text() and "daraltıldı" not in win.lbl_range.text()
+    win.spin_end.setValue(3)
+    text = win.lbl_range.text()
+    assert "daraltıldı" in text and "s" in text
+    win.close()
+
+
+# ------------------------------------------------------ sekmeler ve FFT
+def test_tabs_and_fft_plot(qapp, analysed):
+    pipe, results = analysed
+    win = MainWindow()
+    win.pipeline = pipe
+    win.cmb_view_channel.addItems(list(pipe.source.channel_names))
+    assert win.tabs.count() == 2
+    assert win.tabs.tabText(0) == "Genel Bakış"
+    assert "FFT" in win.tabs.tabText(1)
+
+    res = results[-1]
+    win.results.append(res)
+    win._show_result(res)
+    assert win.plot_fft.curve.xData is not None and win.plot_fft.curve.xData.size > 0
+    # FFT ekseni Hz: en yüksek frekans Nyquist'e yakın olmalı
+    assert win.plot_fft.curve.xData[-1] == pytest.approx(
+        pipe.source.sample_rate / 2, rel=0.01)
+    assert len(win.plot_fft._lines) > 0
+    win.close()
+
+
+def test_display_channel_does_not_change_diagnosis(qapp, analysed):
+    """Gösterim kanalı yalnızca çizimi etkiler; teşhis analiz kanalına aittir."""
+    pipe, results = analysed
+    win = MainWindow()
+    win.pipeline = pipe
+    win.cmb_view_channel.addItems(list(pipe.source.channel_names))
+    res = results[-1]
+    win.results.append(res)
+
+    win.cmb_view_channel.setCurrentIndex(0)
+    win._show_result(res)
+    table_first = [win.table.item(0, c).text() for c in range(win.table.columnCount())]
+    fft_first = win.plot_fft.curve.yData.copy()
+
+    win.cmb_view_channel.setCurrentIndex(2)
+    win._show_result(res)
+    table_second = [win.table.item(0, c).text() for c in range(win.table.columnCount())]
+    fft_second = win.plot_fft.curve.yData
+
+    assert table_first == table_second, "gösterim kanalı indeksleri değiştirdi"
+    assert not np.array_equal(fft_first, fft_second), "FFT kanala göre değişmedi"
+    win.close()

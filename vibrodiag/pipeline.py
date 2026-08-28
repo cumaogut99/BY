@@ -42,7 +42,13 @@ from .dsp.order_tracking import (
     plan_blocks,
     resample_array_to_angle,
 )
-from .dsp.spectrum import OrderSpectrum, decimate_xy, order_spectrum
+from .dsp.spectrum import (
+    FrequencySpectrum,
+    OrderSpectrum,
+    decimate_xy,
+    frequency_spectrum,
+    order_spectrum,
+)
 from .dsp.tsa import TsaResult, compute_tsa
 from .indicators import (
     BasicStats,
@@ -81,6 +87,10 @@ class BlockResult:
     angle_y: np.ndarray = field(default_factory=lambda: np.zeros(0))
 
     order_spectra: Dict[str, OrderSpectrum] = field(default_factory=dict)
+    # Hz tanım bölgesinde spektrum: order ekseni devirle kayan bileşenleri
+    # sabitler, Hz ekseni yapısal rezonansları sabitler. İkisi bir arada
+    # hangi tepenin dönüşle ilgili olduğunu ayırt etmeyi sağlar.
+    spectra_hz: Dict[str, FrequencySpectrum] = field(default_factory=dict)
     channel_stats: Dict[str, BasicStats] = field(default_factory=dict)
     tsa: Dict[str, TsaResult] = field(default_factory=dict)
     gear_signals: Dict[str, GearSignals] = field(default_factory=dict)
@@ -244,12 +254,17 @@ class DiagnosticPipeline:
 
         # --- 2) ham zaman bloğu (kurtogram + zarf + genel istatistik) -------
         x_time, fs = self.resampler.read_time_block(block, self.primary_channel)
+        nyquist = 0.5 * fs
         for ch in self.channels:
             if ch == self.primary_channel:
                 res.channel_stats[ch] = basic_stats(x_time)
+                res.spectra_hz[ch] = frequency_spectrum(
+                    x_time, fs, block.mean_rpm, max_freq=nyquist, channel=ch)
             else:
                 xc, _ = self.resampler.read_time_block(block, ch)
                 res.channel_stats[ch] = basic_stats(xc)
+                res.spectra_hz[ch] = frequency_spectrum(
+                    xc, fs, block.mean_rpm, max_freq=nyquist, channel=ch)
 
         # zaman dalga formu (seyreltilmiş, tepe koruyan)
         if x_time.size:

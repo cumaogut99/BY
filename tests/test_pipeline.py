@@ -226,3 +226,49 @@ def test_rpm_ripple_does_not_break_tsa(tmp_path):
         # senkron enerji oranı yüksek kalmalı: TSA bozulmamış demektir
         assert res.tsa["S1"].sync_ratio > 0.8
         assert res.report.overall_severity <= Severity.WATCH
+
+
+# ------------------------------------------------- Hz tanım bölgesi spektrumu
+def test_frequency_spectrum_is_produced_for_every_channel(sim_factory):
+    pipe, results = _run(sim_factory, "hzspec", [FaultSpec("local_crack", "Z1", 1.2)])
+    res = results[-1]
+    assert set(res.spectra_hz) == set(pipe.channels)
+
+    sp = res.spectra_hz[pipe.primary_channel]
+    fs = pipe.source.sample_rate
+    assert sp.freqs[-1] == pytest.approx(fs / 2, rel=0.01)     # Nyquist'e kadar
+    assert sp.resolution == pytest.approx(fs / (res.block.duration * fs), rel=0.05)
+
+    # kavrama frekansı Hz ekseninde beklenen yerde ve baskın olmalı
+    gmf = res.kinematics.mesh_freq["GMF1"]
+    assert sp.amplitude_at(gmf) > 5 * sp.amplitude_at(gmf * 0.6)
+
+
+def test_frequency_and_order_spectra_agree_on_total_energy(sim_factory):
+    """İki spektrum aynı sinyali farklı eksende gösterir; toplam enerji uyumlu."""
+    pipe, results = _run(sim_factory, "energy", ())
+    res = results[-1]
+    ch = pipe.primary_channel
+    rms_hz = res.spectra_hz[ch].total_rms
+    rms_time = res.channel_stats[ch].rms
+    assert rms_hz == pytest.approx(rms_time, rel=0.05)
+
+
+def test_frequency_spectrum_tracks_speed_while_order_spectrum_does_not(sim_factory):
+    """Devir değişince GMF Hz'de kayar, order'da sabit kalır."""
+    pipe, results = _run(sim_factory, "hzshift", (), duration=60.0,
+                         rpm=900.0, rpm_end=1800.0, seed=6)
+    first, last = results[0], results[-1]
+    ch = pipe.primary_channel
+
+    gmf_first = first.kinematics.mesh_freq["GMF1"]
+    gmf_last = last.kinematics.mesh_freq["GMF1"]
+    assert gmf_last > 1.4 * gmf_first                     # devir gerçekten arttı
+
+    # Hz ekseninde tepe kayar
+    assert first.spectra_hz[ch].amplitude_at(gmf_first) > \
+        5 * first.spectra_hz[ch].amplitude_at(gmf_last)
+    # order ekseninde ise iki blokta da 29. order'da
+    for res in (first, last):
+        sp = res.order_spectra[ch]
+        assert sp.amplitude_at(29.0) > 5 * sp.amplitude_at(20.0)

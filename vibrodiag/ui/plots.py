@@ -21,6 +21,7 @@ from ..kinematics import FrequencyMarker
 __all__ = [
     "TimeWaveformPlot",
     "OrderSpectrumPlot",
+    "FrequencySpectrumPlot",
     "KurtogramPlot",
     "EnvelopePlot",
     "TrendPlot",
@@ -187,6 +188,101 @@ class OrderSpectrumPlot(_BasePlot):
             self.addItem(item, ignoreBounds=True)
             self._labels.append(item)
         return self._labels[index]
+
+
+class FrequencySpectrumPlot(_BasePlot):
+    """İmlecin bulunduğu bloğun FFT'si (Hz ekseninde).
+
+    Order spektrumundan farkı: burada eksen FİZİKSEL frekanstır. Devirle
+    ölçeklenmeyen kaynaklar (yapısal rezonans, elektrik, komşu makine)
+    Hz ekseninde sabit kalır; dişli bileşenleri ise devir değiştikçe kayar.
+    Kinematik işaretçiler o bloğun devrinden hesaplanıp Hz olarak çizilir.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__("Blok FFT'si (Frekans Spektrumu)", "Frekans [Hz]",
+                         "Genlik [g]", parent)
+        self.curve = self.plot(pen=pg.mkPen("#8e7dff", width=1))
+        self._lines: List[pg.InfiniteLine] = []
+        self._labels: List[pg.TextItem] = []
+        self._log = False
+        self.info = pg.TextItem("", color="#8fa0b8", anchor=(0, 0))
+        self.addItem(self.info, ignoreBounds=True)
+
+    def set_log_mode(self, enabled: bool) -> None:
+        self._log = bool(enabled)
+        self.setLogMode(x=False, y=self._log)
+        self.setLabel("left", "Genlik [g]" + (" (log)" if self._log else ""))
+
+    def _line(self, index: int) -> pg.InfiniteLine:
+        while len(self._lines) <= index:
+            item = pg.InfiniteLine(pos=0.0, angle=90)
+            self.addItem(item, ignoreBounds=True)
+            self._lines.append(item)
+        return self._lines[index]
+
+    def _label(self, index: int) -> pg.TextItem:
+        while len(self._labels) <= index:
+            item = pg.TextItem("", anchor=(0, 1))
+            self.addItem(item, ignoreBounds=True)
+            self._labels.append(item)
+        return self._labels[index]
+
+    def update_data(self, spectrum, markers: Sequence[FrequencyMarker] = (),
+                    max_freq: Optional[float] = None) -> None:
+        for item in self._lines:
+            item.setVisible(False)
+        for item in self._labels:
+            item.setVisible(False)
+        if spectrum is None or spectrum.amplitude.size == 0:
+            self.curve.setData([], [])
+            self.info.setText("")
+            return
+
+        freqs, amp = spectrum.freqs, spectrum.amplitude
+        if max_freq is not None:
+            keep = freqs <= max_freq
+            freqs, amp = freqs[keep], amp[keep]
+        if self._log:
+            amp = np.maximum(amp, 1e-9)
+        self.curve.setData(freqs, amp)
+
+        y_max = float(amp.max()) if amp.size else 1.0
+        if self._log:
+            y_max = float(np.log10(y_max))
+        x_max = float(freqs[-1]) if freqs.size else 0.0
+
+        # yalnızca ana bileşenler etiketlenir (şaft 1x + kavrama harmonikleri)
+        wanted = [m for m in markers
+                  if m.kind == "mesh" or (m.kind == "shaft" and not m.key[0].isdigit())]
+        min_gap = x_max * 0.035          # yatayda çakışan etiketleri birleştir
+        n_line = n_label = 0
+        placed: List[float] = []
+        for m in sorted(wanted, key=lambda x: x.frequency):
+            if not (0 < m.frequency <= x_max):
+                continue
+            color = MARKER_COLORS.get(m.kind, "#888888")
+            line = self._line(n_line)
+            n_line += 1
+            line.setPen(pg.mkPen(color, width=2, style=QtCore.Qt.DashLine))
+            line.setPos(m.frequency)
+            line.setVisible(True)
+            if any(abs(m.frequency - f) < min_gap for f in placed):
+                continue                 # çizgi çizilir ama etiket yazılmaz
+            placed.append(m.frequency)
+            txt = self._label(n_label)
+            txt.setText(f"{m.key} ({m.frequency:.0f} Hz)", color=color)
+            txt.setPos(m.frequency, y_max * (1.0 - 0.09 * (n_label % 3)))
+            txt.setVisible(True)
+            n_label += 1
+
+        # bilgi satırı sağ üstte: etiketlerle çakışmaz
+        self.info.setText(
+            f"Çözünürlük {spectrum.resolution:.2f} Hz  |  "
+            f"{spectrum.mean_rpm:.0f} d/dk  |  kanal {spectrum.channel}"
+        )
+        self.info.setAnchor((1, 0))
+        self.info.setPos(x_max, y_max * 1.02)
 
 
 class KurtogramPlot(pg.GraphicsLayoutWidget):
