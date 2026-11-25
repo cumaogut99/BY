@@ -44,7 +44,7 @@ class ImportDialog(QtWidgets.QDialog):
 
         info = QtWidgets.QLabel(
             f"<b>{self.path.name}</b><br>"
-            f"<span style='color:#9aa6b8;'>Tespit edilen: {self.fmt.describe()}</span>"
+            f"<span style='color:#8c95a5;'>Tespit edilen: {self.fmt.describe()}</span>"
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -79,9 +79,9 @@ class ImportDialog(QtWidgets.QDialog):
             )
             if abs(self.fmt.sample_rate - default_sample_rate) / max(default_sample_rate, 1) > 0.02:
                 note.setText(note.text() + f"  (ayarlanan: {default_sample_rate:.0f} Hz)")
-                note.setStyleSheet("color:#e67e22;")
+                note.setStyleSheet("color:#f97316;")
             else:
-                note.setStyleSheet("color:#2ecc71;")
+                note.setStyleSheet("color:#22c55e;")
             rl.addWidget(note, 1)
         layout.addWidget(rate_box)
 
@@ -104,7 +104,7 @@ class ImportDialog(QtWidgets.QDialog):
             layout.addWidget(table)
 
         self.warning = QtWidgets.QLabel("")
-        self.warning.setStyleSheet("color:#e74c3c;")
+        self.warning.setStyleSheet("color:#ef4444;")
         layout.addWidget(self.warning)
 
         buttons = QtWidgets.QDialogButtonBox(

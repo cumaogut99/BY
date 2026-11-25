@@ -1,4 +1,4 @@
-"""Arayüz duman (smoke) testleri.
+"""Arayüz testleri.
 
 Qt kurulu değilse (ör. başsız sunucu) tüm modül atlanır; çekirdek analiz
 katmanının Qt bağımlılığı yoktur.
@@ -21,19 +21,41 @@ except ImportError as exc:                                         # pragma: no 
 
 
 from vibrodiag.config import AppConfig                             # noqa: E402
+from vibrodiag.diagnosis.thresholds import Severity                # noqa: E402
 from vibrodiag.pipeline import DiagnosticPipeline                  # noqa: E402
+from vibrodiag.reference import Reference, analyze_recording, compare  # noqa: E402
 from vibrodiag.simulate import FaultSpec                           # noqa: E402
 from vibrodiag.ui.main_window import MainWindow                    # noqa: E402
-from vibrodiag.ui.panels import DiagnosisTextBox, HealthPanel, IndicatorTable  # noqa: E402
-from vibrodiag.ui.plots import (                                   # noqa: E402
-    EnvelopePlot, KurtogramPlot, OrderSpectrumPlot, TimeWaveformPlot, TrendPlot,
+from vibrodiag.ui.panels import (                                  # noqa: E402
+    ComponentGrid, DeviationTable, FindingsView, IndicatorTable, VerdictBanner,
 )
+from vibrodiag.ui.plots import (                                   # noqa: E402
+    EnvelopePlot, KurtogramPlot, OrderSpectrumPlot, ReferenceSpectrumPlot,
+    TimeWaveformPlot, TrendPlot,
+)
+from vibrodiag.ui.workers import RecordingRequest, RecordingWorker  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def qapp():
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     yield app
+
+
+@pytest.fixture
+def make_win(tmp_path):
+    """Kullanıcının ev dizinine dokunmayan pencere fabrikası."""
+    made = []
+
+    def _make(**kw):
+        kw.setdefault("reference_path", tmp_path / "referans.json")
+        w = MainWindow(**kw)
+        made.append(w)
+        return w
+
+    yield _make
+    for w in made:
+        w.close()
 
 
 @pytest.fixture(scope="module")
@@ -44,6 +66,27 @@ def analysed(sim_factory):
     return pipe, results
 
 
+@pytest.fixture(scope="module")
+def ui_reference(sim_factory):
+    """Üç sağlam kayıttan referans (aynı kanal)."""
+    fps, ch = [], None
+    for seed in (21, 22, 23):
+        src, prof = sim_factory(f"uiref{seed}", (), 16.0, seed=seed)
+        ra = analyze_recording(src, prof, name=f"sağlam {seed}", channel=ch)
+        ch = ra.channel
+        fps.append(ra.fingerprint)
+    return Reference(fps)
+
+
+def _wait(qapp, cond, ms=120_000):
+    timer = QtCore.QElapsedTimer()
+    timer.start()
+    while not cond() and timer.elapsed() < ms:
+        qapp.processEvents()
+    return cond()
+
+
+# --------------------------------------------------------------- grafikler
 def test_plots_accept_real_results(qapp, analysed):
     pipe, results = analysed
     res = results[-1]
@@ -73,69 +116,95 @@ def test_plots_accept_real_results(qapp, analysed):
     trend.update_series("FM4", [r.indicators["Z2"].fm4 for r in results], "#ff6b81")
     assert "FM4" in trend._curves
 
+    ref = ReferenceSpectrumPlot()
+    ref.set_reference(sp.orders, sp.amplitude, sp.amplitude * 0.8, sp.amplitude * 1.2)
+    ref.set_test(sp.orders, sp.amplitude)
+    assert ref.ref_curve.xData.size == ref.test_curve.xData.size > 0
+
 
 def test_plots_survive_empty_payloads(qapp):
     TimeWaveformPlot().update_data(np.zeros(0), np.zeros(0))
     OrderSpectrumPlot().update_data(np.zeros(0), np.zeros(0), ())
     KurtogramPlot().update_data(None)
     EnvelopePlot().update_data(None, {})
+    p = ReferenceSpectrumPlot()
+    p.set_reference([], [], [], [])
+    p.set_test([], [])
 
 
+# ----------------------------------------------------------------- paneller
 def test_panels_render_report(qapp, analysed):
-    _, results = analysed
+    pipe, results = analysed
     res = results[-1]
+    gb = pipe.gearbox
 
-    health = HealthPanel()
-    health.update_report(res.report, "test")
-    assert "DURUM" in health.status.text()
+    banner = VerdictBanner()
+    banner.set_report(res.report, "kaynak")
+    assert banner.verdict() == "ARIZALI"            # ALARM -> sade dil
+    banner.set_idle()
+    assert banner.verdict() == "Henüz test yok"
+
+    grid = ComponentGrid(gb)
+    grid.update_report(res.report)
+    assert grid.tiles["Z2"].status.text() in ("UYARI", "ALARM")
+    assert grid.tiles["S3"].status.text() == "NORMAL"
 
     table = IndicatorTable()
     table.update_indicators(res.indicators)
-    assert table.rowCount() == len(res.indicators)
-    assert table.item(0, 0).text()
+    assert table.columnCount() == len(res.indicators)
+    assert table.rowCount() == len(IndicatorTable.ROWS)
+    assert table.item(1, 1).text()                  # Z2 FM4
 
-    box = DiagnosisTextBox()
-    box.update_report(res.report)
-    html = box.toHtml()
-    assert "GENEL DURUM" in html
-    assert "Ara Mil" in html                        # hatalı dişli metinde
+    view = FindingsView()
+    view.update_report(res.report, header="Blok")
+    assert "Ara Mil" in view.plain()
 
 
-def test_main_window_shows_result(qapp, analysed):
+def test_deviation_table_lists_largest_first(qapp, analysed, ui_reference):
+    pipe, _ = analysed
+    ra = analyze_recording(pipe.source, pipe.profile, channel=ui_reference.channel)
+    cmp_ = compare(ra.fingerprint, ui_reference, pipe.gearbox)
+    t = DeviationTable(pipe.gearbox)
+    t.update_deviations(cmp_.deviations, limit=8)
+    assert t.rowCount() == 8
+    assert t.item(0, 0).text() == "Z2"              # en büyük sapma arızalı dişlide
+    assert float(t.item(0, 5).text()) >= float(t.item(1, 5).text())
+
+
+# ------------------------------------------------------------ ana pencere
+def test_details_page_shows_results(qapp, analysed, make_win):
     pipe, results = analysed
-    win = MainWindow()
-    win.source, win.profile, win.pipeline = pipe.source, pipe.profile, pipe
-    win.cmb_channel.addItems(list(pipe.source.channel_names))
-    win.slider.setRange(0, pipe.n_blocks - 1)
-    win._draw_interval_ms = 0.0        # bu test içeriği ölçüyor, kısıtlamayı değil
+    win = make_win()
     for res in results:
         win.on_result(res)
+    win._populate_details()
     win.show()
+    win.go_to(2)
     qapp.processEvents()
 
-    assert win.table.rowCount() == 3
-    assert "ALARM" in win.health.status.text()
+    assert win.table.columnCount() == 3
     assert win.plot_order.curve.xData.size > 0
-    assert "Blok" in win.lbl_block.text()
+    assert win.lbl_block.text().startswith(f"Blok {results[-1].index + 1}")
+    assert win.cmb_channel.count() == len(pipe.channels)
 
-    # kanal ve dalga formu değiştirme çökmemeli
+    win.slider.setValue(results[1].index)
+    assert win.lbl_block.text().startswith(f"Blok {results[1].index + 1}")
+    # kanal / dalga formu / işaretçi değişimleri çökmemeli
     win.cmb_wave.setCurrentIndex(1)
     win.cmb_channel.setCurrentIndex(1)
     win.chk_sidebands.setChecked(False)
+    win.chk_log.setChecked(True)
     qapp.processEvents()
-    win.close()
 
 
-def test_ring_buffer_caps_memory(qapp):
-    win = MainWindow()
+def test_ring_buffer_caps_memory(qapp, make_win):
+    win = make_win()
     assert win.results.maxlen == MainWindow.MAX_CACHED_RESULTS
-    win.close()
 
 
-def test_export_writes_csv(qapp, analysed, tmp_path, monkeypatch):
-    pipe, results = analysed
-    win = MainWindow()
-    win.pipeline = pipe
+def test_export_writes_csv(qapp, analysed, make_win, tmp_path, monkeypatch):
+    _, results = analysed
+    win = make_win()
     for res in results:
         win.results.append(res)
     out = tmp_path / "trend.csv"
@@ -144,74 +213,136 @@ def test_export_writes_csv(qapp, analysed, tmp_path, monkeypatch):
         staticmethod(lambda *a, **k: (str(out), "CSV (*.csv)")),
     )
     win.on_export()
-    assert out.exists()
     lines = out.read_text(encoding="utf-8").splitlines()
     assert len(lines) == len(results) + 1
-    win.close()
+
+
+def test_test_flow_without_reference(qapp, sim_factory, make_win):
+    """Kayıt aç -> analiz -> mutlak eşiklerle karar + grafik sayfası dolu."""
+    source, _ = sim_factory("flow", [FaultSpec("local_crack", "Z1", 1.4)], 16.0)
+    win = make_win()
+    win.start_test(RecordingRequest(str(source.path), constant_rpm=1200.0, name="ünite"))
+    assert win.btn_cancel.isVisibleTo(win)
+    assert _wait(qapp, lambda: win._worker is None)
+
+    assert win.test is not None and win.test.analysis.completed
+    assert win.comparison is None                    # referans yok
+    assert win.banner.verdict() in ("ŞÜPHELİ", "ARIZALI")
+    assert "Referans yok" in win.banner.source.text()
+    assert win.components.tiles["Z1"].status.text() in ("UYARI", "ALARM")
+    assert len(win.results) == win.test.analysis.n_blocks
+    assert win.slider.isEnabled()
+    assert not win.btn_add_to_ref.isHidden()
+    assert win.source is not None                    # grafik sayfası için açık
+
+
+def test_reference_decides_verdict(qapp, sim_factory, make_win, ui_reference, tmp_path):
+    """Referans varken karar kıyastan gelir; sağlam ünite SAĞLAM çıkar."""
+    ui_reference.save(tmp_path / "referans.json")
+    win = make_win()
+    assert len(win.reference) == 3                   # dosyadan yüklendi
+    assert win.ref_table.rowCount() == 3
+    assert "3 kayıt" in win.ref_pill.text()
+
+    healthy, _ = sim_factory("uihealthy", (), 16.0, seed=31)
+    win.start_test(RecordingRequest(str(healthy.path), constant_rpm=1200.0))
+    assert _wait(qapp, lambda: win._worker is None)
+    assert win.comparison is not None
+    assert win.test.analysis.channel == ui_reference.channel   # kanal kilitli
+    assert win.banner.verdict() == "SAĞLAM"
+    assert win.deviations.isVisibleTo(win)
+
+    faulty, _ = sim_factory("uifaulty", [FaultSpec("local_crack", "Z3", 1.0)], 16.0, seed=32)
+    win.start_test(RecordingRequest(str(faulty.path), constant_rpm=1200.0))
+    assert _wait(qapp, lambda: win._worker is None)
+    assert win.banner.verdict() in ("ŞÜPHELİ", "ARIZALI")
+    assert win.components.tiles["Z3"].status.text() in ("UYARI", "ALARM")
+    assert win.components.tiles["Z1"].status.text() in ("NORMAL", "İZLE")
+
+
+def test_reference_add_remove_persists(qapp, analysed, make_win, ui_reference, tmp_path):
+    path = tmp_path / "referans.json"
+    win = make_win(reference_path=path)
+    assert len(win.reference) == 0 and "yok" in win.ref_pill.text()
+    for fp in ui_reference.recordings[:2]:
+        win._add_fingerprint(fp)
+    assert path.exists() and win.ref_table.rowCount() == 2
+
+    win.ref_table.selectRow(0)
+    win.on_ref_remove()
+    assert len(win.reference) == 1
+    assert len(Reference.load(path)) == 1            # diske yazıldı
+
+
+def test_reference_worker_adds_recording(qapp, sim_factory, make_win):
+    source, _ = sim_factory("uirefadd", (), 16.0, seed=41)
+    win = make_win()
+    worker = RecordingWorker(RecordingRequest(str(source.path), constant_rpm=1200.0,
+                                              name="eklenen"), win.config)
+    worker.done.connect(win.on_ref_done)
+    worker.finished.connect(win.on_ref_finished)
+    win._ref_worker = worker
+    win._start_job(worker)
+    assert _wait(qapp, lambda: win._ref_worker is None and not win._jobs)
+    assert [fp.name for fp in win.reference.recordings] == ["eklenen"]
+
+
+def test_cancel_stops_analysis(qapp, sim_factory, make_win):
+    source, _ = sim_factory("uicancel", (), 40.0)
+    win = make_win()
+    win.start_test(RecordingRequest(str(source.path), constant_rpm=1200.0))
+    assert _wait(qapp, lambda: len(win.results) >= 2)
+    win.on_cancel()
+    assert _wait(qapp, lambda: win._worker is None)
+    assert win.test is not None and not win.test.analysis.completed
+    assert "YARIM" in win.lbl_rec_meta.text()
 
 
 # ------------------------------------------- kararlılık / çökme korumaları
-def test_worker_survives_garbage_collection(qapp, tmp_path):
+def test_worker_survives_garbage_collection(qapp, sim_factory, make_win):
     """İşçi nesnesi iş parçacığı çalışırken çöp toplanmamalı.
 
     moveToThread() sahiplik oluşturmaz. Python referansı tutulmazsa işçi
     silinir, iş parçacığı serbest bırakılmış belleğe erişir ve uygulama iz
-    bırakmadan kapanır - kullanıcının bildirdiği çökme buydu.
+    bırakmadan kapanır.
     """
     import gc
-    import numpy as np
-    from vibrodiag.io.ingest import array_to_binary
-    from vibrodiag.ui.workers import LoaderWorker
-
-    data = np.random.randn(2000, 3).astype(np.float32)
-    path = tmp_path / "d.f32"
-    array_to_binary(data, path, 10_000.0, ("X", "Y", "Z"))
-
-    win = MainWindow()
-    loaded = []
-    worker = LoaderWorker(str(path), win.config)
-    worker.loaded.connect(loaded.append)
+    source, _ = sim_factory("gc", (), 16.0)
+    win = make_win()
+    probe = _ThreadProbe()
+    worker = RecordingWorker(RecordingRequest(str(source.path), constant_rpm=1200.0),
+                             win.config)
+    worker.done.connect(probe.record)
     win._start_job(worker)
-
     del worker            # yerel referans bırakılır
     gc.collect()          # çöp toplayıcı zorlanır
-
-    deadline = QtCore.QElapsedTimer()
-    deadline.start()
-    while not loaded and deadline.elapsed() < 5000:
-        qapp.processEvents()
-    assert loaded, "işçi çalışmadı (nesne erken silinmiş olabilir)"
-    assert loaded[0].n_samples == 2000
-    assert len(win._jobs) <= 1
-    win.close()
-
-
-def test_jobs_are_released_after_completion(qapp, tmp_path):
-    import numpy as np
-    from vibrodiag.io.ingest import array_to_binary
-    from vibrodiag.ui.workers import LoaderWorker
-
-    array_to_binary(np.zeros((500, 3), np.float32), tmp_path / "z.f32",
-                    10_000.0, ("X", "Y", "Z"))
-    win = MainWindow()
-    done = []
-    worker = LoaderWorker(str(tmp_path / "z.f32"), win.config)
-    worker.finished.connect(lambda: done.append(True))
-    win._start_job(worker)
-    timer = QtCore.QElapsedTimer()
-    timer.start()
-    while (done == [] or win._jobs) and timer.elapsed() < 5000:
-        qapp.processEvents()
-    assert done, "iş tamamlanmadı"
+    assert _wait(qapp, lambda: not win._jobs)
+    assert probe.threads, "işçi çalışmadı (nesne erken silinmiş olabilir)"
     assert win._jobs == [], "biten işin referansları bırakılmadı"
-    win.close()
 
 
-def test_display_errors_do_not_kill_the_window(qapp, analysed):
+def test_worker_reports_bad_input(qapp, tmp_path, make_win):
+    win = make_win()
+    errors = []
+
+    class _Sink(QtCore.QObject):
+        @QtCore.Slot(str)
+        def got(self, msg):
+            errors.append(msg)
+
+    sink = _Sink()
+    worker = RecordingWorker(RecordingRequest(str(tmp_path / "yok.f32"),
+                                              constant_rpm=1200.0), win.config)
+    worker.failed.connect(sink.got)
+    win._start_job(worker)
+    assert _wait(qapp, lambda: not win._jobs, 10_000)
+    assert errors
+
+
+def test_display_errors_do_not_kill_the_window(qapp, analysed, make_win):
     """Çizim sırasındaki bir hata uygulamayı düşürmemeli."""
-    pipe, results = analysed
-    win = MainWindow()
-    win.pipeline = pipe
+    _, results = analysed
+    win = make_win()
     res = results[-1]
 
     def _boom(*args, **kwargs):
@@ -224,20 +355,16 @@ def test_display_errors_do_not_kill_the_window(qapp, analysed):
         assert "çizilemedi" in win.statusBar().currentMessage()
     finally:
         win.plot_wave.update_data = original     # type: ignore[assignment]
-
-    # pencere hâlâ çalışır durumda olmalı
     win._show_result(res)
-    assert win.table.rowCount() == 3
-    win.close()
+    assert win.table.columnCount() == 3
 
 
-def test_file_dialogs_avoid_native_shell_on_windows(qapp, monkeypatch):
+def test_file_dialogs_avoid_native_shell_on_windows(qapp, monkeypatch, make_win):
     """Windows'ta yerel diyalog kapalı olmalı (shell uzantısı yüklenmesin)."""
-    win = MainWindow()
+    win = make_win()
     monkeypatch.setattr(os, "name", "nt")
     monkeypatch.delenv("VIBRODIAG_NATIVE_DIALOGS", raising=False)
-    opts = win._file_dialog_options()
-    assert opts & QtWidgets.QFileDialog.Option.DontUseNativeDialog
+    assert win._file_dialog_options() & QtWidgets.QFileDialog.Option.DontUseNativeDialog
 
     monkeypatch.setenv("VIBRODIAG_NATIVE_DIALOGS", "1")
     assert not (win._file_dialog_options()
@@ -247,13 +374,12 @@ def test_file_dialogs_avoid_native_shell_on_windows(qapp, monkeypatch):
     monkeypatch.delenv("VIBRODIAG_NATIVE_DIALOGS", raising=False)
     assert not (win._file_dialog_options()
                 & QtWidgets.QFileDialog.Option.DontUseNativeDialog)
-    win.close()
 
 
-def test_close_keeps_source_open_if_thread_will_not_stop(qapp, analysed):
+def test_close_keeps_source_open_if_thread_will_not_stop(qapp, analysed, tmp_path):
     """İş parçacığı durmazsa memmap kapatılmamalı (erişim ihlali riski)."""
     pipe, _ = analysed
-    win = MainWindow()
+    win = MainWindow(reference_path=tmp_path / "r.json")
     win.source = pipe.source
     closed = []
     win.source.close = lambda: closed.append(True)      # type: ignore[assignment]
@@ -265,17 +391,39 @@ def test_close_keeps_source_open_if_thread_will_not_stop(qapp, analysed):
     stuck = _StuckThread()
     win._jobs.append((stuck, QtCore.QObject()))
     win.close()
+    del win.source.close
     assert not closed, "durmayan iş parçacığı varken kaynak kapatıldı"
 
 
-def test_close_releases_source_when_idle(qapp, analysed):
+def test_close_releases_source_when_idle(qapp, analysed, tmp_path):
     pipe, _ = analysed
-    win = MainWindow()
+    win = MainWindow(reference_path=tmp_path / "r.json")
     win.source = pipe.source
     closed = []
     win.source.close = lambda: closed.append(True)      # type: ignore[assignment]
     win.close()
+    del win.source.close
     assert closed == [True]
+
+
+def test_recording_dialog_builds_request(qapp, sim_factory, tmp_path):
+    from vibrodiag.ui.dialogs import RecordingDialog
+    source, _ = sim_factory("dlg", (), 16.0)
+    rpm = tmp_path / "devir.csv"
+    rpm.write_text("time_s,rpm\n0,1200\n16,1200\n", encoding="utf-8")
+    dlg = RecordingDialog("Test", ("X", "Y", "Z"), 10_000.0, locked_channel="Y",
+                          ask_name=True)
+    assert not dlg.btn_ok.isEnabled()
+    dlg.set_data_path(str(source.path))
+    assert not dlg.btn_ok.isEnabled()              # devir dosyası eksik
+    dlg.ed_rpm.setText(str(rpm))
+    assert dlg.btn_ok.isEnabled()
+    req = dlg.request()
+    assert req.rpm_path == str(rpm) and req.constant_rpm is None
+    assert req.channel == "Y" and not dlg.cmb_channel.isEnabled()
+    assert req.name == source.path.stem
+    dlg.rb_const.setChecked(True)
+    assert dlg.request().constant_rpm == 1200.0
 
 
 # ------------------------- iş parçacığı güvenliği (çökme regresyonu)
@@ -291,7 +439,7 @@ def test_worker_signals_never_connect_to_lambdas():
     """
     import re
     from pathlib import Path
-    for name in ("vibrodiag/ui/main_window.py", "tdms2csv/gui.py"):
+    for name in ("vibrodiag/ui/main_window.py", "vibrodiag/ui/dialogs.py", "tdms2csv/gui.py"):
         path = Path(__file__).resolve().parents[1] / name
         source = path.read_text(encoding="utf-8")
         bad = re.findall(r"\b(?:worker|thread)\.\w+\.connect\(\s*(?:lambda|_)", source)
@@ -311,47 +459,32 @@ class _ThreadProbe(QtCore.QObject):
         self.threads.append(QtCore.QThread.currentThread())
 
 
-def test_analysis_signals_arrive_on_the_gui_thread(qapp, sim_factory):
+def test_worker_signals_arrive_on_the_gui_thread(qapp, sim_factory, make_win):
     """İşçi sinyalleri ANA iş parçacığında teslim edilmeli.
 
     Uygulamanın kullandığı bağlantı biçimi (QObject metodu) korunur; ölçüm
     ayrı bir QObject sonda ile yapılır. Sinyali düz bir fonksiyona bağlamak
-    ölçmek istediğimiz hatayı testin kendisinde üretirdi: alıcı QObject
-    değilse bağlantı doğrudan kurulur ve slot işçi iş parçacığında çalışır -
-    Qt::QueuedConnection verilse bile.
+    ölçmek istediğimiz hatayı testin kendisinde üretirdi.
     """
-    from vibrodiag.config import AppConfig
-    from vibrodiag.pipeline import DiagnosticPipeline
-    from vibrodiag.ui.workers import AnalysisWorker
-
     gui_thread = QtCore.QThread.currentThread()
-    source, profile = sim_factory("threadsafe", (), 16.0)
-    win = MainWindow()
-    win.source, win.profile = source, profile
-    win.cmb_channel.addItems(list(source.channel_names))
-    win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
-    win.slider.setRange(0, win.pipeline.n_blocks - 1)
-
+    source, _ = sim_factory("threadsafe", (), 16.0)
+    win = make_win()
     probe_result, probe_progress = _ThreadProbe(), _ThreadProbe()
-    worker = AnalysisWorker(win.pipeline, max_blocks=4)
+    worker = RecordingWorker(RecordingRequest(str(source.path), constant_rpm=1200.0),
+                             win.config, emit_blocks=True)
     worker.result.connect(win.on_result)                  # uygulamadaki biçim
-    worker.progress.connect(win._on_analysis_progress)    # uygulamadaki biçim
+    worker.progress.connect(win._on_progress)             # uygulamadaki biçim
     worker.result.connect(probe_result.record)
     worker.progress.connect(probe_progress.record)
     win._start_job(worker)
-
-    timer = QtCore.QElapsedTimer()
-    timer.start()
-    while win._jobs and timer.elapsed() < 60_000:
-        qapp.processEvents()
+    assert _wait(qapp, lambda: not win._jobs)
 
     assert probe_result.threads, "hiç sonuç sinyali gelmedi"
     assert all(t is gui_thread for t in probe_result.threads), \
         "sonuç sinyali işçi iş parçacığında teslim edildi"
     assert all(t is gui_thread for t in probe_progress.threads), \
         "ilerleme sinyali işçi iş parçacığında teslim edildi"
-    assert len(win.results) == 4
-    win.close()
+    assert len(win.results) == len(probe_result.threads)
 
 
 def test_plain_function_connection_is_direct_and_must_be_avoided(qapp):
@@ -397,129 +530,3 @@ def test_plain_function_connection_is_direct_and_must_be_avoided(qapp):
         "QObject metodu kuyruklanmalıydı"
     assert plain_threads and plain_threads[0] is not gui_thread, \
         "lambda beklenenin aksine kuyruklandı - kural değişmiş olabilir"
-
-
-# --------------------------------------------- duraklat / devam et
-def test_pause_and_resume_covers_every_block(qapp, sim_factory):
-    """Duraklat -> Devam Et: bloklar tekrarlanmadan ve atlanmadan tamamlanmalı."""
-    from PySide6 import QtCore
-    source, profile = sim_factory("resume", (), 30.0)
-    win = MainWindow()
-    win.source, win.profile = source, profile
-    win.cmb_channel.addItems(list(source.channel_names))
-
-    win.on_run()
-    timer = QtCore.QElapsedTimer()
-    timer.start()
-    while len(win.results) < 3 and timer.elapsed() < 60_000:
-        qapp.processEvents()
-    win.on_stop()
-    while win._worker is not None and timer.elapsed() < 90_000:
-        qapp.processEvents()
-
-    paused_count = len(win.results)
-    total = win.pipeline.n_blocks
-    assert 0 < paused_count < total, "duraklatma çalışmadı"
-    assert win._paused_at == win.results[-1].index + 1
-    assert "Devam Et" in win.btn_run.text()
-    assert not win.btn_restart.isHidden()
-
-    win.on_run()                                    # devam
-    timer.restart()
-    while win._worker is not None and timer.elapsed() < 180_000:
-        qapp.processEvents()
-
-    indices = [r.index for r in win.results]
-    assert indices == sorted(indices), "bloklar sırasız"
-    assert len(indices) == len(set(indices)), "blok tekrarlandı"
-    assert set(indices) == set(range(total)), "blok atlandı"
-    assert win._paused_at is None
-    assert win.btn_run.text() == "Analizi Başlat"
-    win.close()
-
-
-def test_new_data_clears_pause_state(qapp, sim_factory, tmp_path):
-    from vibrodiag.io.ingest import array_to_binary
-    import numpy as np
-    source, profile = sim_factory("clearpause", (), 16.0)
-    win = MainWindow()
-    win.source, win.profile = source, profile
-    win._paused_at = 5
-    win.pipeline = object()                          # sahte
-    array_to_binary(np.zeros((1000, 3), np.float32), tmp_path / "n.f32",
-                    10_000.0, ("X", "Y", "Z"))
-    from vibrodiag.io.sources import open_source
-    win.on_data_loaded(open_source(tmp_path / "n.f32"))
-    assert win._paused_at is None and win.pipeline is None
-    win.close()
-
-
-# --------------------------------------------- ekran tazeleme kısıtlaması
-def test_display_is_throttled_but_no_result_is_lost(qapp, sim_factory):
-    """Her blok çizilmez ama her blok BİRİKTİRİLİR."""
-    from PySide6 import QtCore
-    source, profile = sim_factory("throttle", (), 30.0)
-    win = MainWindow()
-    win.source, win.profile = source, profile
-    win._draw_interval_ms = 10_000.0                 # çizimi fiilen kapat
-
-    drawn = []
-    original = win._show_result
-    win._show_result = lambda res: (drawn.append(res.index), original(res))
-
-    win.on_run()
-    timer = QtCore.QElapsedTimer()
-    timer.start()
-    while win._worker is not None and timer.elapsed() < 180_000:
-        qapp.processEvents()
-
-    total = win.pipeline.n_blocks
-    assert len(win.results) == total, "sonuç kaybı var"
-    assert len(drawn) < total, "kısıtlama çalışmadı"
-    # son blok her hâlükârda çizilmeli
-    assert drawn[-1] == total - 1
-    win.close()
-
-
-def test_frozen_label_states(qapp, sim_factory):
-    """Canlı takip kapalıyken etiket hangi bloğun görüldüğünü söylemeli."""
-    source, profile = sim_factory("frozen", (), 16.0)
-    from vibrodiag.config import AppConfig
-    from vibrodiag.pipeline import DiagnosticPipeline
-    win = MainWindow()
-    win.source, win.profile = source, profile
-    win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
-    res = win.pipeline.analyze(2)
-    win.results.append(res)
-    win._show_result(res)
-
-    text = win.lbl_block.text()
-    assert "Blok 3/" in text                          # 1 tabanlı gösterim
-    assert f"{res.block.t0:.2f}" in text and f"{res.block.t1:.2f}" in text
-    assert "DONDURULDU" not in text                   # analiz çalışmıyor
-
-    win._worker = object()                            # analiz sürüyormuş gibi
-    win.chk_follow.setChecked(False)
-    win._update_block_label(res)
-    assert "DONDURULDU" in win.lbl_block.text()
-    win._worker = None
-    win.close()
-
-
-def test_slider_navigation_turns_off_live_follow(qapp, sim_factory):
-    from vibrodiag.config import AppConfig
-    from vibrodiag.pipeline import DiagnosticPipeline
-    source, profile = sim_factory("slider", (), 16.0)
-    win = MainWindow()
-    win.source, win.profile = source, profile
-    win.pipeline = DiagnosticPipeline(source, profile, AppConfig())
-    for i in range(3):
-        win.results.append(win.pipeline.analyze(i))
-    win.slider.setRange(0, win.pipeline.n_blocks - 1)
-    win.chk_follow.setChecked(True)
-
-    win.slider.setValue(1)
-    qapp.processEvents()
-    assert not win.chk_follow.isChecked(), "gezinme canlı takibi kapatmadı"
-    assert "Blok 2/" in win.lbl_block.text()
-    win.close()

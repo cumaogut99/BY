@@ -5,6 +5,10 @@ teşhis uygulaması**. Makine öğrenmesi **kullanılmaz**: her sonuç kinematik
 hesaplamalar, sinyal işleme ve açıkça yazılmış kural setleriyle deterministik
 olarak üretilir; her bulgu "hangi dişli / hangi şaft" ve "neden" bilgisini taşır.
 
+Dişli kutusu tek başına değil **motora takılı** test edildiği için karar,
+sağlam ünitelerden oluşturulan bir **referansla kıyas** üzerinden verilir
+(bkz. §2). Referans tanımlanmadığında mutlak eşikli kural motoru devreye girer.
+
 ---
 
 ## 1. Hızlı başlangıç
@@ -19,8 +23,17 @@ python -m vibrodiag.cli simulate --out data/sim.f32 --duration 60 \
 # Komut satırından analiz + trend CSV
 python -m vibrodiag.cli analyze --data data/sim.f32 --rpm data/sim.rpm.csv --csv trend.csv
 
+# Sağlam ünitelerden referans oluştur (3-5 kayıt önerilir)
+python -m vibrodiag.cli reference add --ref referans.json --data saglam1.f32 --rpm saglam1.rpm.csv
+python -m vibrodiag.cli reference add --ref referans.json --data saglam2.f32 --rpm saglam2.rpm.csv
+python -m vibrodiag.cli reference show --ref referans.json
+
+# Test edilen üniteyi referansla karşılaştır (çıkış kodu: 0 sağlam, 1 şüpheli/arızalı)
+python -m vibrodiag.cli compare --ref referans.json --data test.f32 --rpm test.rpm.csv
+
 # Grafik arayüz
-python run.py --data data/sim.f32 --rpm data/sim.rpm.csv
+python run.py
+python run.py --data data/sim.f32 --rpm data/sim.rpm.csv   # kayıtla açılır
 ```
 
 Kinematik frekansları görmek için:
@@ -31,7 +44,92 @@ python -m vibrodiag.cli info --rpm 1800
 
 ---
 
-## 2. Sistem ve kinematik
+## 2. Motora takılı test: referans tabanlı teşhis
+
+### Sorun
+
+Dişli kutusu tek başına çalıştırılamıyor, **motora takılı** ölçülüyor. Motorun
+ateşleme darbeleri, krank harmonikleri ve blok rezonansları **krank ile
+senkrondur**: TSA onları bastıramaz. Mutlak eşikli kurallar (FM4 > 4.5,
+2x/1x > 0.5 ...) bu motor imzasını dişli/şaft arızası sanar.
+
+Sentetik doğrulamada (4 silindirli motor: 2. order ateşleme + darbeler) bu
+birebir görüldü: **sağlam** ünitelerin dördü de mutlak kurallarla
+*"Krank dişlisi çatlağı + krank mili kaçıklığı — ALARM"* çıktı.
+
+![Referanssız: sağlam ünite ARIZALI görünüyor](docs/saglam_referanssiz.png)
+
+### Çözüm: sağlam ünitelerden referans
+
+Aynı düzenekte (aynı motor, sensör konumu, devir ve yük) sağlam olduğu bilinen
+birkaç ünitenin kaydı alınır. Motor imzası bu kayıtların hepsinde bulunduğu
+için kıyasta **sadeleşir**; geriye yalnızca test edilen ünitenin referanstan
+**farkı** kalır.
+
+![Aynı sağlam ünite referansla: SAĞLAM](docs/saglam_referansli.png)
+
+Nasıl çalışır (`vibrodiag/reference.py`):
+
+1. Kayıt mevcut hattan geçer (order tracking, TSA, ayrıştırma...).
+2. Her bloktan ~30 öznitelik çıkarılır: dişli başına FM4, M6A, tepe faktörü,
+   FM0, yan bant oranı/genliği, zarf payı, GMF genliği, TSA RMS; şaft başına
+   radyal 1x/2x ve eksenel 1x; genel RMS ve kurtosis.
+3. Bloklar %10'luk **devir kovalarına** ayrılır, her kovada öznitelik başına
+   **medyan** alınır → kaydın *parmak izi*.
+4. **Referans** = kova bazında parmak izlerinin medyanı (merkez) ve yayılımı.
+   Yayılım = max(kayıtlar arası std, ½·blok saçılımı, alt sınır) ×
+   √(1+1/n). Alt sınırlar az kayıtla aşırı hassasiyeti önler (ör. genlikler
+   için %10–20, FM4 için 0.25).
+5. Test kaydı aynı kovada kıyaslanır: **z = (test − merkez) / yayılım**.
+   z ≥ 3 İZLE, ≥ 5 UYARI, ≥ 8 ALARM. Genlik özniteliklerinde ayrıca en az
+   ×1.25 (+2 dB) artış aranır.
+6. Sapmalar arıza gruplarına çevrilir:
+
+| Sapan öznitelikler | Bulgu |
+|---|---|
+| FM4 / M6A / tepe faktörü (+ yan bant, zarf payı) | Lokal diş hasarı (çatlak / kırık başlangıcı) |
+| yukarıdakiler + FM0 | İlerlemiş diş hasarı / kırık |
+| yalnızca yan bant / zarf payı | Modülasyon artışı (eksantriklik şüphesi) |
+| GMF genliği / TSA RMS | Kavrama genliği artışı (aşınma / yük / yağlama) |
+| şaft 2x radyal veya 1x eksenel | Şaft kaçıklığı |
+| yalnızca şaft 1x radyal | Şaft balanssızlığı |
+| yalnızca genel RMS / kurtosis | Genel titreşim artışı (kaynak belirsiz) |
+
+GMF'ler çakıştığı için (ara dişli düzeni) aşınma tek dişliye atfedilemez ve
+"kavrama bölgesi" olarak raporlanır. Güçlü bir dişli hasarının komşu dişlilerde
+bıraktığı zayıf iz (TSA sızıntısı) bir kademe düşürülür.
+
+### Doğrulama (motor uyarımlı sentetik veri, 4 sağlam referans)
+
+| Test ünitesi | Mutlak kurallar | Referans kıyası |
+|---|---|---|
+| Sağlam (farklı kazanç / kavrama genliği) | ALARM: Z1 çatlak + kaçıklık ✗ | **NORMAL** (en büyük z = 0.1) |
+| Z2 lokal çatlak | ALARM: Z1 **ve** Z2 + kaçıklık | **ALARM yalnızca Ara Mil Dişlisi** |
+| Z3 lokal çatlak | ALARM: Z3 + Z1 + kaçıklık | **ALARM yalnızca Pervane Şaftı Dişlisi** |
+| S3 balanssızlık | ALARM: Z1 çatlak + S1 kaçıklık ✗ | **ALARM: Pervane Şaftı balanssızlığı** |
+| S1 kaçıklık | ALARM: kaçıklık + Z1 çatlak | **ALARM yalnızca Krank Mili kaçıklığı** |
+| Z1 aşınma (GMF ×1.67, +4.5 dB) | ALARM: Z1 çatlak + kaçıklık ✗ | **UYARI: kavrama genliği artışı** |
+
+Bu senaryolar `tests/test_reference.py` içinde sabitlenmiştir.
+
+### Dikkat edilmesi gerekenler
+
+* **Referansa yalnızca sağlam olduğu bilinen üniteler** girmeli. Uygulama her
+  kaydı diğerlerinden kurulan referansla kıyaslar (*tutarlılık* sütunu);
+  arızalı ya da farklı koşulda alınmış bir kayıt burada öne çıkar.
+* **3–5 kayıt** önerilir. 1–2 kayıtla üniteler arası yayılım bilinemez,
+  varsayılan alt sınırlar kullanılır (rapora not düşülür).
+* **Koşullar aynı olmalı**: motor, sensör konumu/montajı, kanal, devir, yük.
+  Devir farkı kova eşleştirmesiyle karşılanır; referansta olmayan bir devirde
+  en yakın kova kullanılır ve uyarı verilir. Yük ölçülmediği için yük farkı
+  genlik özniteliklerinde sapma olarak görünebilir.
+* Tüm kayıtlar **aynı birincil kanalla** analiz edilir; referansın kanalı
+  sonraki kayıtlara otomatik uygulanır.
+* Referans, motor/test düzeneği değişince yeniden oluşturulmalıdır.
+
+---
+
+## 3. Sistem ve kinematik
 
 | Büyüklük | Değer |
 |---|---|
@@ -73,7 +171,7 @@ Bunun iki kaçınılmaz sonucu vardır:
 Uygulama bu çakışmayı gizlemez: `gearbox.gmf_degenerate` ile bildirir ve her
 rapora not düşer. Kademe ayrımı GMF genliğinden yapılamayacağı için, **hangi
 dişlinin hatalı olduğu TSA yalıtımı, yan bant aralığı ve zarf spektrumu payı
-ile belirlenir** (bkz. §5) — doğrulama testlerinde üç dişli için de ayrı ayrı
+ile belirlenir** (bkz. §6) — doğrulama testlerinde üç dişli için de ayrı ayrı
 %100 doğru atıf sağlanmıştır.
 
 Farklı bir mimariye (ara milde iki ayrı dişli bulunan bileşik tren) geçilirse
@@ -86,7 +184,7 @@ GearboxConfig(stage2_pinion_teeth=17)    # ara milde ayrı 17 dişli çıkış p
 
 ---
 
-## 3. Sinyal işleme hattı
+## 4. Sinyal işleme hattı
 
 ```
  memmap ham veri (5–10 GB, diskte kalır)
@@ -100,7 +198,7 @@ GearboxConfig(stage2_pinion_teeth=17)    # ara milde ayrı 17 dişli çıkış p
         │   + açısal aliasing öncesi alçak geçiren filtre
         ▼
  [2] TSA — şaft başına (S1, S2, S3)
-        │   diğer şaftların artıkları LS ile temizlenir (kritik, bkz. §6)
+        │   diğer şaftların artıkları LS ile temizlenir (kritik, bkz. §7)
         ▼
  [3] Ayrıştırma: Regular / Difference / Residual  (tam bin maskeleri)
         ▼
@@ -158,7 +256,7 @@ bir kademe düşürür ve gerekçesine lider dişlinin adını yazar.
 
 ---
 
-## 4. Sağlık indeksleri
+## 5. Sağlık indeksleri
 
 | İndeks | Tanım | Sağlıklı referans | Neyi yakalar |
 |---|---|---|---|
@@ -182,7 +280,7 @@ FM4 ve NA4\*).
 
 ---
 
-## 5. Kural tabanlı çıkarım motoru
+## 6. Kural tabanlı çıkarım motoru
 
 | Kural | Teşhis | Tetikleme koşulu |
 |---|---|---|
@@ -232,7 +330,7 @@ th = Thresholds.load("esikler.json")
 
 ---
 
-## 6. Büyük dosya mimarisi (5–10 GB)
+## 7. Büyük dosya mimarisi (5–10 GB)
 
 Ölçüm — **2 GB dosya, 10.850 blok** (bkz. `scripts/benchmark_large.py`):
 
@@ -278,69 +376,46 @@ Sentetik doğrulamada iki sistematik yanlış-alarm kaynağı bulundu ve gideril
 
 ---
 
-## 7. Arayüz
+## 8. Arayüz
 
-![VibroDiag arayüzü](docs/arayuz.png)
+Arayüz üç sayfadan oluşur; her şey tek bir iş akışına indirildi:
+**kayıt aç → tüm kayıt analiz edilir → tek karar.**
 
-*Ara Mil dişlisinde (Z=31) lokal diş çatlağı senaryosu: indeks tablosunda
-FM4=17.71 ve NA4\*=20.61 kırmızı, teşhis kutusunda hatalı dişli adıyla
-raporlanıyor.*
+![Test sayfası](docs/arayuz.png)
 
-```
-+---------------------------------------+--------------------------+
-| 1. Zaman/Açı dalga formu              | Sağlık skoru (renkli)    |
-|    (ham sinyal veya TSA)              | İndeks tablosu           |
-+---------------------------------------|  (yeşil/sarı/turuncu/    |
-| 2. Order spektrumu                    |   kırmızı hücreler)      |
-|    f_rot1/2/3, GMF1/GMF2 + yan bant   |                          |
-|    işaretçileri otomatik çizilir      | Teşhis / çıkarım metni   |
-+---------------------------------------|                          |
-| 3. Fast Kurtogram ısı haritası        | Kinematik frekanslar     |
-|    (maksimum SK noktası işaretli)     |                          |
-+---------------------------------------| İndeks trend grafiği     |
-| 4. Zarf spektrumu (order ekseninde)   |                          |
-+---------------------------------------+--------------------------+
-| Blok gezinme kaydırıcısı | canlı takip | ilerleme çubuğu          |
-+------------------------------------------------------------------+
-```
+**Test** — *Kayıt Aç ve Analiz Et* tek diyalogda veri dosyasını, devir
+kaynağını (devir dosyası veya sabit devir; aynı adlı `.rpm.csv` otomatik
+bulunur) ve kanalı sorar. Kaydın tamamı arka planda analiz edilir ve sonuç
+sade dille verilir: **SAĞLAM / İZLENMELİ / ŞÜPHELİ / ARIZALI**. Altında her
+dişli ve şaft için durum kartı, bulgular (neden + öneri) ve referansa göre en
+büyük sapmalar tablosu yer alır. Referans varsa karar kıyastan, yoksa mutlak
+eşiklerin kayıt boyu özetinden gelir (bir bulgu blokların en az yarısında
+görülmeliydi). *Referansa Ekle* ile sağlam bulunan ünite doğrudan referansa
+katılabilir.
 
-**Araç çubuğu seçenekleri**
+![Referans sayfası](docs/referans.png)
 
-* **Kanal** — order spektrumunun gösterileceği eksen (X/Y/Z).
-* **Dalga formu** — ham zaman sinyali ↔ TSA (açı serisi).
-* **Yan bant işaretçileri** — GMF çevresindeki f_rot aralıklı çizgiler.
-* **Log ölçek** — spektrum genliklerini logaritmik gösterir; küçük yan bantlar
-  ve yapısal rezonans belirginleşir:
+**Referans** — sağlam kayıtların listesi, tutarlılık kontrolü ve referans
+bandı (min–maks) üzerine bindirilmiş test spektrumu. Referans otomatik olarak
+`~/.vibrodiag/referans.json` dosyasına kaydedilir (`--ref` veya
+`VIBRODIAG_REFERENCE` ile değiştirilebilir); *Dışa/İçe Aktar* ile başka
+bilgisayara taşınabilir.
 
-![Logaritmik ölçek](docs/arayuz_log.png)
+![Grafikler sayfası](docs/grafikler.png)
 
-Order spektrumu açısal Nyquist'in %80'ine kadar hesaplanır; varsayılan görünüm
-kavrama bölgesine odaklanır, fare tekerleğiyle rezonans bölgesine kadar
-uzaklaştırılabilir.
+**Grafikler** — uzman görünümü: zaman/TSA dalga formu, order spektrumu
+(f_rot, GMF ve yan bant işaretçileri), fast kurtogram, zarf spektrumu, dişli
+indeks tablosu ve indeks trendi. Kaydırıcıyla son test kaydının blokları
+arasında gezinilir (son 240 blok bellekte tutulur). *Log ölçek* küçük yan
+bantları ve yapısal rezonansı belirginleştirir.
 
-### Analiz akışı: duraklat / devam et / dondur
-
-Analiz **canlı veri toplama değildir** — kayıt bloklara bölünür ve bloklar
-sırayla işlenirken sonuçlar geldikçe ekrana yansır. Ekranda değerlerin akması
-işlemin ilerlemesidir, benzetim değildir.
-
-* **Duraklat** — işlenen blok tamamlanınca durur. Düğme *"Devam Et (blok N/M)"*
-  hâline gelir ve analiz **kaldığı yerden** sürer; trend ve NA4\* temel
-  çizgileri korunur. Baştan başlamak için *Baştan Başlat* kullanılır (bu,
-  temel çizgileri de sıfırlar).
-* **Canlı takip** — kapatıldığında ekran o anki blokta **dondurulur**, analiz
-  arka planda sürmeye devam eder. Blok etiketi sarıya döner ve
-  `DONDURULDU ▸ Blok 12/37 | t = 18.36 – 19.82 s | 1315 d/dk` biçiminde
-  **hangi ana ait olduğunu** yazar. Kaydırıcıyla geçmiş bloklara bakmak canlı
-  takibi kendiliğinden kapatır.
-* **Ekran tazeleme kısıtlaması** — sonuçların *hepsi* biriktirilir, ancak ekran
-  saniyede en çok 5 kez tazelenir. Ölçüm: çizim blok başına ~155 ms, analiz
-  ~139 ms sürüyordu; her bloğu çizmek toplam süreyi neredeyse ikiye
-  katlıyordu. Son blok her hâlükârda çizilir.
+Önceki sürümdeki duraklat / devam et / baştan başlat / canlı takip /
+dondurma denetimleri kaldırıldı: analiz kaydın tamamında çalışır, gerekirse
+*İptal* edilir; grafikler analiz bittikten sonra çizilir.
 
 ---
 
-## 8. Sorun giderme ve kayıt (log)
+## 9. Sorun giderme ve kayıt (log)
 
 Uygulama her açılışta bir kayıt dosyası tutar ve yolunu başlangıçta yazar:
 
@@ -414,7 +489,7 @@ Ayrıca çizim sırasında oluşan hatalar yutulur, kayda yazılır ve durum
 
 ---
 
-## 9. Proje yapısı
+## 10. Proje yapısı
 
 ```
 vibrodiag/
@@ -422,6 +497,7 @@ vibrodiag/
 ├── kinematics.py          # frekans ve order hesapları, spektrum işaretçileri
 ├── indicators.py          # FM0, FM4, M6A, M8A, NA4*, SLF + trend takibi
 ├── pipeline.py            # blok bazlı analiz hattı (orkestrasyon)
+├── reference.py           # sağlam parmak izi, referans, kıyas ve teşhis
 ├── simulate.py            # sentetik veri üreteci (hata enjeksiyonlu)
 ├── cli.py                 # komut satırı arayüzü
 ├── io/
@@ -441,33 +517,37 @@ vibrodiag/
 │   ├── thresholds.py      # tüm eşikler (JSON'a kaydedilebilir)
 │   └── rules.py           # R1–R6 kural setleri + kalıcılık filtresi
 └── ui/
-    ├── main_window.py     # ana pencere
-    ├── plots.py           # 4 grafik paneli
-    ├── panels.py          # teşhis panosu
-    └── workers.py         # arka plan iş parçacıkları
+    ├── main_window.py     # ana pencere: Test / Referans / Grafikler
+    ├── dialogs.py         # kayıt + devir + kanal seçimi (tek diyalog)
+    ├── import_dialog.py   # CSV kolon eşleme
+    ├── panels.py          # karar bandı, bileşen kartları, tablolar
+    ├── plots.py           # grafikler (pyqtgraph)
+    ├── theme.py           # renkler ve stil sayfası
+    └── workers.py         # arka plan analiz işçisi
 ```
 
 ---
 
-## 10. Test
+## 11. Test
 
 ```bash
-python -m pytest tests -q                      # 157 test (Qt yoksa 131 geçer, 7 atlanır)
+python -m pytest tests -q                      # Qt yoksa arayüz testleri atlanır
 python scripts/benchmark_large.py --size-gb 2  # bellek/hız kıyaslaması
 ```
 
 Test kapsamı: kinematik doğrulama, akış dönüşümü, devir entegrasyonu, order
 tracking (devir rampasında order kilitlenmesi), TSA bastırma oranı, ayrıştırma
 tamlığı, LS kestirim doğruluğu, kurtogram/zarf, indeks referans değerleri,
-kural motoru, arayüz duman testleri ve **uçtan uca hata → doğru dişli**
-senaryoları (her dişli ve her şaft için ayrı ayrı doğrulanır).
+kural motoru, **referans kıyası** (motor uyarımlı sağlam ünite → NORMAL,
+her arıza → doğru bileşen, arızalı referans üyesinin tespiti), arayüz akış
+testleri ve **uçtan uca hata → doğru dişli** senaryoları.
 
 Arayüz testleri Qt kurulu değilse otomatik atlanır — çekirdek analiz katmanının
 Qt bağımlılığı yoktur, başsız (headless) sunucuda da çalışır.
 
 ---
 
-## 11. Yardımcı araç: tdms2csv
+## 12. Yardımcı araç: tdms2csv
 
 Depoda, TDMS (NI LabVIEW / DEWESoft) dosyalarını CSV'ye çeviren **bağımsız**
 bir araç da bulunur. Kendi arayüzü ve komut satırı vardır, bu uygulamaya
@@ -482,7 +562,7 @@ Ayrıntılar: [`tdms2csv/README.md`](tdms2csv/README.md)
 
 ---
 
-## 12. Veri formatları
+## 13. Veri formatları
 
 > **Canlı veri toplama yoktur.** Uygulama yalnızca kaydedilmiş dosyaları
 > okur; donanım/DAQ bağlantısı, seri port veya soket erişimi içermez.

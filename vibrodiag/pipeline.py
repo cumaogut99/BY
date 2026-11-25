@@ -92,6 +92,10 @@ class BlockResult:
     primary_channel: str = ""
     markers: Tuple[FrequencyMarker, ...] = ()
     speed_bin_label: str = ""
+    # kural motoruna giren şaft kanıtları ve zarf spektrumu şaft payları
+    # (referans karşılaştırması bunları da kullanır)
+    shaft_evidence: List[ShaftEvidence] = field(default_factory=list)
+    envelope_shares: Dict[str, Tuple[float, float]] = field(default_factory=dict)
     elapsed_ms: float = 0.0
 
     @property
@@ -404,6 +408,8 @@ class DiagnosticPipeline:
             shafts.append(ev)
 
         env_peak = self._envelope_shaft_shares(res)
+        res.shaft_evidence = shafts
+        res.envelope_shares = env_peak
 
         gears: List[GearEvidence] = []
         for gear in gb.gears:

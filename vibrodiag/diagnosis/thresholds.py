@@ -37,10 +37,10 @@ SEVERITY_LABELS = {
 }
 
 SEVERITY_COLORS = {
-    Severity.OK: "#2ecc71",       # yeşil
-    Severity.WATCH: "#f1c40f",    # sarı
-    Severity.WARNING: "#e67e22",  # turuncu
-    Severity.ALARM: "#e74c3c",    # kırmızı
+    Severity.OK: "#22c55e",       # yeşil
+    Severity.WATCH: "#eab308",    # sarı
+    Severity.WARNING: "#f97316",  # turuncu
+    Severity.ALARM: "#ef4444",    # kırmızı
 }
 
 

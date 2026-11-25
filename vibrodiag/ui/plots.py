@@ -19,6 +19,7 @@ from PySide6 import QtCore
 from ..kinematics import FrequencyMarker
 
 __all__ = [
+    "ReferenceSpectrumPlot",
     "TimeWaveformPlot",
     "OrderSpectrumPlot",
     "KurtogramPlot",
@@ -33,8 +34,12 @@ MARKER_COLORS = {
     "sideband": "#9b59b6",
 }
 
-pg.setConfigOptions(antialias=False, useOpenGL=False, background="#12151c",
-                    foreground="#c8d0dc")
+PLOT_BG = "#1c212b"
+PLOT_FG = "#8c95a5"
+TITLE_COLOR = "#e7eaf0"
+
+pg.setConfigOptions(antialias=False, useOpenGL=False, background=PLOT_BG,
+                    foreground=PLOT_FG)
 
 
 class _BasePlot(pg.PlotWidget):
@@ -42,10 +47,10 @@ class _BasePlot(pg.PlotWidget):
 
     def __init__(self, title: str, x_label: str, y_label: str, parent=None):
         super().__init__(parent=parent)
-        self.setTitle(title, color="#dfe6f0", size="10pt")
+        self.setTitle(title, color=TITLE_COLOR, size="10pt")
         self.setLabel("bottom", x_label)
         self.setLabel("left", y_label)
-        self.showGrid(x=True, y=True, alpha=0.25)
+        self.showGrid(x=True, y=True, alpha=0.12)
         self.setMenuEnabled(False)
         self.setClipToView(True)
         vb = self.getViewBox()
@@ -64,11 +69,11 @@ class TimeWaveformPlot(_BasePlot):
         """mode: 'time' (ham) | 'angle' (TSA, tur cinsinden)."""
         self._mode = mode
         if mode == "angle":
-            self.setTitle("Açı Serisi - TSA (Krank Mili)", color="#dfe6f0", size="10pt")
+            self.setTitle("Açı Serisi - TSA (Krank Mili)", color=TITLE_COLOR, size="10pt")
             self.setLabel("bottom", "Açı [tur]")
             self.curve.setPen(pg.mkPen("#ffd166", width=1))
         else:
-            self.setTitle("Zaman Dalga Formu (Ham)", color="#dfe6f0", size="10pt")
+            self.setTitle("Zaman Dalga Formu (Ham)", color=TITLE_COLOR, size="10pt")
             self.setLabel("bottom", "Zaman [s]")
             self.curve.setPen(pg.mkPen("#5dd6a0", width=1))
 
@@ -353,3 +358,45 @@ class TrendPlot(_BasePlot):
         for c in self._curves.values():
             self.removeItem(c)
         self._curves.clear()
+
+
+class ReferenceSpectrumPlot(_BasePlot):
+    """Referans bandı (min-maks) + referans ortalaması + test kaydı.
+
+    Motor kaynaklı order'lar (ateşleme vb.) referansta da bulunduğundan bant
+    içinde kalır; test eğrisinin bandın DIŞINA çıktığı yerler farkı gösterir.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__("Ortalama Order Spektrumu: Test vs Referans",
+                         "Order [krank devrinin katı]", "Genlik", parent)
+        self.setLogMode(x=False, y=True)
+        self.addLegend(offset=(-10, 10))
+        band_pen = pg.mkPen((91, 140, 255, 0))
+        self._lo = self.plot(pen=band_pen)
+        self._hi = self.plot(pen=band_pen)
+        self.band = pg.FillBetweenItem(self._lo, self._hi, brush=pg.mkBrush(91, 140, 255, 55))
+        self.addItem(self.band)
+        self.ref_curve = self.plot(pen=pg.mkPen("#7aa2ff", width=1), name="Referans ort.")
+        self.test_curve = self.plot(pen=pg.mkPen(249, 115, 22, 190, width=1), name="Test")
+
+    @staticmethod
+    def _pos(a) -> np.ndarray:
+        return np.maximum(np.asarray(a, dtype=float), 1e-9)
+
+    def set_reference(self, orders, mean, lo, hi) -> None:
+        orders = np.asarray(orders, dtype=float)
+        if orders.size == 0:
+            for c in (self._lo, self._hi, self.ref_curve):
+                c.setData([], [])
+            return
+        self._lo.setData(orders, self._pos(lo))
+        self._hi.setData(orders, self._pos(hi))
+        self.ref_curve.setData(orders, self._pos(mean))
+
+    def set_test(self, orders, amp) -> None:
+        orders = np.asarray(orders, dtype=float)
+        if orders.size == 0:
+            self.test_curve.setData([], [])
+            return
+        self.test_curve.setData(orders, self._pos(amp))

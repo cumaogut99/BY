@@ -3,6 +3,9 @@
 Kullanım:
     python -m vibrodiag.cli simulate  --out data/sim.f32 --fault local_crack:Z1:1.5
     python -m vibrodiag.cli analyze   --data data/sim.f32 --rpm data/rpm.csv --csv out.csv
+    python -m vibrodiag.cli reference add  --ref ref.json --data saglam1.f32 --rpm d1.csv
+    python -m vibrodiag.cli reference show --ref ref.json
+    python -m vibrodiag.cli compare   --ref ref.json --data test.f32 --rpm d.csv
     python -m vibrodiag.cli gui       [--data ... --rpm ...]
     python -m vibrodiag.cli info
 """
@@ -144,6 +147,82 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _analyze_full(args: argparse.Namespace, channel: Optional[str] = None):
+    from .reference import analyze_recording
+    cfg = AppConfig.load(args.config) if getattr(args, "config", None) else AppConfig()
+    source, profile = _open_inputs(args, cfg)
+    name = getattr(args, "name", None) or Path(args.data).stem
+
+    def progress(done: int, total: int) -> None:
+        print(f"\r  {name}: blok {done}/{total}", end="", flush=True)
+
+    try:
+        ra = analyze_recording(source, profile, cfg, name=name, channel=channel,
+                               on_progress=progress)
+    finally:
+        print()
+        source.close()
+    return cfg, ra
+
+
+def _load_reference(path: str):
+    from .reference import Reference
+    p = Path(path)
+    return Reference.load(p) if p.exists() else Reference()
+
+
+def cmd_reference(args: argparse.Namespace) -> int:
+    from .diagnosis.thresholds import Severity
+    ref = _load_reference(args.ref)
+    if args.action == "add":
+        if not args.data:
+            raise SystemExit("reference add: --data gerekli")
+        _, ra = _analyze_full(args, channel=ref.channel)
+        ref.add(ra.fingerprint)
+        ref.save(args.ref)
+        print(f"Eklendi: {ra.fingerprint.name} ({ra.n_blocks} blok, kanal {ra.channel}) "
+              f"-> {args.ref} [{len(ref)} kayıt]")
+    elif args.action == "remove":
+        names = [fp.name for fp in ref.recordings]
+        if args.name not in names:
+            print(f"Kayıt bulunamadı: {args.name}")
+            return 1
+        ref.remove(names.index(args.name))
+        ref.save(args.ref)
+        print(f"Kaldırıldı: {args.name} [{len(ref)} kayıt]")
+    if len(ref) == 0:
+        print("Referans boş.")
+        return 0
+    print(f"\nReferans: {args.ref}  |  {len(ref)} kayıt  |  kanal {ref.channel}  |  "
+          f"devir: {ref.bins_text()}")
+    checks = ref.self_check(AppConfig().gearbox)
+    for fp, (_, level, text) in zip(ref.recordings, checks):
+        tag = Severity.name(level) if len(ref) >= 2 else "-"
+        print(f"  {fp.name:<24s} {fp.rpm_text:>16s} {fp.n_blocks:5d} blok  "
+              f"[{tag}] {text}")
+    if len(ref) < 3:
+        print("\nNOT: Güvenilir kıyas için 3-5 sağlam kayıt önerilir.")
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    from .reference import compare
+    ref = _load_reference(args.ref)
+    if len(ref) == 0:
+        print(f"Referans boş veya bulunamadı: {args.ref}")
+        return 2
+    cfg, ra = _analyze_full(args, channel=ref.channel)
+    result = compare(ra.fingerprint, ref, cfg.gearbox)
+    print("=" * 70)
+    print(f"TEST: {ra.fingerprint.name}  ({ra.n_blocks} blok, {ra.fingerprint.rpm_text})")
+    print("=" * 70)
+    print(result.report.as_text())
+    print("\nEn büyük sapmalar:")
+    for d in result.top(args.top):
+        print(f"  {d.component:<8s} {d.describe()}")
+    return 0 if result.report.overall_severity < 2 else 1
+
+
 def cmd_gui(args: argparse.Namespace) -> int:
     try:
         from .ui.main_window import run_app
@@ -152,7 +231,8 @@ def cmd_gui(args: argparse.Namespace) -> int:
               f"PySide6 ve pyqtgraph kurulu olmalı:  pip install PySide6 pyqtgraph")
         return 2
     return run_app(data=args.data, rpm=args.rpm, constant_rpm=args.constant_rpm,
-                   debug=getattr(args, "debug", False))
+                   debug=getattr(args, "debug", False),
+                   reference=getattr(args, "ref", None))
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -206,10 +286,31 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("-v", "--verbose", action="store_true")
     a.set_defaults(func=cmd_analyze)
 
+    def _inputs(sp: argparse.ArgumentParser, required: bool = True) -> None:
+        sp.add_argument("--data", required=required)
+        sp.add_argument("--rpm", help="devir CSV dosyası (time,rpm)")
+        sp.add_argument("--constant-rpm", type=float, default=None)
+        sp.add_argument("--usecols", default=None, help="CSV kolon indeksleri (örn. 1,2,3)")
+        sp.add_argument("--config", default=None)
+
+    r = sub.add_parser("reference", help="Sağlam ünite referansını yönet")
+    r.add_argument("action", choices=("add", "show", "remove"))
+    r.add_argument("--ref", required=True, help="referans dosyası (.json)")
+    r.add_argument("--name", default=None, help="kayıt adı (add/remove)")
+    _inputs(r, required=False)
+    r.set_defaults(func=cmd_reference)
+
+    c = sub.add_parser("compare", help="Kaydı referansla karşılaştır")
+    c.add_argument("--ref", required=True)
+    c.add_argument("--top", type=int, default=10)
+    _inputs(c)
+    c.set_defaults(func=cmd_compare)
+
     g = sub.add_parser("gui", help="Grafik arayüzü başlat")
     g.add_argument("--data", default=None)
     g.add_argument("--rpm", default=None)
     g.add_argument("--constant-rpm", type=float, default=None)
+    g.add_argument("--ref", default=None, help="referans dosyası (varsayılan ~/.vibrodiag/referans.json)")
     g.add_argument("--debug", action="store_true",
                    help="ayrıntılı kayıt tut")
     g.set_defaults(func=cmd_gui)

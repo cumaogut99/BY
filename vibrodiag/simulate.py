@@ -57,6 +57,15 @@ class SimulationSpec:
     mesh_amp: Tuple[float, ...] = (1.0, 0.45, 0.2)   # GMF harmonik genlikleri
     shaft_amp: Tuple[float, ...] = (0.35, 0.12, 0.05)
     faults: List[FaultSpec] = field(default_factory=list)
+    # --- motor kaynaklı uyarımlar (dişli kutusu motora takılıyken ölçülür) ---
+    # Krank milinin (order, genlik) çiftleri: örn. 4 silindirli 4 zamanlı
+    # motorda ateşleme 2. order'dadır. Krank ile senkron olduğu için TSA bunları
+    # bastıramaz; mutlak eşikli kurallar bunları dişli/şaft arızası sanabilir.
+    engine_orders: Tuple[Tuple[float, float], ...] = ()
+    engine_firing: float = 0.0            # yanma darbesi genliği (0 -> yok)
+    engine_firing_per_rev: float = 2.0    # krank turu başına ateşleme sayısı
+    engine_resonance_hz: float = 1500.0   # blok yapısının rezonansı
+    gain: float = 1.0                     # sensör/montaj kazancı (ünite farkı)
     seed: int = 0
     chunk_seconds: float = 2.0
 
@@ -182,6 +191,23 @@ def simulate_to_file(
                     sig = spec.mesh_amp[0] * (am - 1.0) * np.sin(2 * np.pi * mo * theta)
                     block[:, 0] += sig
                     block[:, 1] += 0.7 * sig
+
+            # --- motor uyarımları (krank senkron) ---
+            for order, amp in spec.engine_orders:
+                sig = amp * np.sin(2 * np.pi * order * theta + 0.9 * order)
+                block[:, 0] += sig
+                block[:, 1] += 0.9 * sig
+                block[:, 2] += 0.6 * sig
+            if spec.engine_firing > 0:
+                fire = _impulse_train(theta * spec.engine_firing_per_rev, t, fs,
+                                      spec.engine_firing, spec.engine_resonance_hz,
+                                      spec.resonance_q)
+                block[:, 0] += fire
+                block[:, 1] += 0.8 * fire
+                block[:, 2] += 0.6 * fire
+
+            if spec.gain != 1.0:
+                block *= spec.gain
 
             # --- gürültü ---
             if spec.noise > 0:
